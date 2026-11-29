@@ -188,6 +188,8 @@ WorldSim's core architecture is a single LLM within a single shared context — 
 
 Each of the seven state files has exactly one authoritative writer (Single Writer per State); the structure stages (①Dramatist / ②Storyliner) are conditionally skipped — they run only when the scheduler wakes them — while the live stages (③–⑥) run every turn. To keep per-turn cognitive load in check, **rules load at the point of use**: SKILL.md keeps only orchestration and constraints; the six phase rule files (`references/phase_*.md`) are read when their stage begins — read, decide, and generate stage by stage, never all at once. Stages are separated by **artifact handoff + script gates**: each stage produces its own write batch (first line `###STAGE:`) and must pass its own `gate <stage> --check` before the next stage begins; the Keeper closes each round with `round-check`; the Writer's narrative passes the W4 anchor check before output — output is the end of the turn.
 
+**World Dynamics interacts with characters in real time**: a character's ACTION is an *attempt*; the world decides the outcome; trains, patrols and crowds advance on registered world processes. World Dynamics runs at three points — W0 in Step1, W1 in ④, and ⑤ commits (see `references/world_dynamics.md`).
+
 **Dramatic craft instead of model stacking** — quality comes from the discipline of screenwriting, not from model count: low cost, results that exceed expectations.
 
 ---

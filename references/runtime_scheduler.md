@@ -48,3 +48,6 @@ precheck 只导出机械信号；以下语义信号由 Step1 对照用户指令�
 | 拍序 `预估时长` 定档准则（拍型量级表+修正规则） | `phase_storyliner.md`·D6 |
 | ①/②唤醒后做法 | `phase_dramatist.md`/`phase_storyliner.md` |
 | ④消费 Runtime Context / ⑤快路径恒在 | `phase_actor.md`/`phase_keeper.md` |
+| 世界态势/世界结算（W0/W1·行动/W1·时间） | `world_dynamics.md`（本表只留指针·不复制定义） |
+| 世界进程/群像态势字段 | `keys.md` |
+| 世界提交 | `phase_keeper.md`「世界提交」 |

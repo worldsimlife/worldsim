@@ -29,7 +29,7 @@ worldctl.py — WorldSim 批量状态管理 V2
                                          ← 循环世界周期重置（全员机械重置+登记+重建倒计时）
   worldctl.py <世界名> round-check       ← 轮完整性检查（⑤场记收尾：direction/world_state 三件套/场景时间线/区域一致性/引用对账）
   worldctl.py <世界名> cast-baseline      ← 场景 cast 基线查询（只读·exit 0 恒过·切场景 init_scene 后运行·scene_card「出场角色/焦外/在场」两栏照此填）
-  worldctl.py <世界名> ledger [轮次]      ← 批次账本查询（只读·各段 op 索引含写入内容·④段另含 MUSE/ACTION/SCHEDULE 分项·落盘后自动写·跨场景回退·取证面）
+  worldctl.py <世界名> ledger [轮次] [--full] ← 批次账本查询（只读·注记头＋提交原文逐字·落盘后自动写·跨场景回退·三类读用面）
   worldctl.py <世界名> init-states      ← 首次启动物化缺失动态文件（幂等·模板+SEED+CHAR_state 骨架·LF·有 regions/ 自动对账）
   worldctl.py <世界名> map-sync         ← world_map 镜像层对账（regions/ 目录树 → 补缺失节点）
   worldctl.py <世界名> lint              ← 规范化检查：报告 YAML 引号/类型问题（只读，不修改）
@@ -326,6 +326,44 @@ def _read_input_utf8(input_file: str | None) -> str:
     return sys.stdin.buffer.read().decode("utf-8")
 
 
+def _expand_stitch_lines(lines: list[str], world_dir: Path):
+    """###STITCH: <tmp文件名> 内联展开（B-1 上行文件通道）：角色子 agent 的返回批次文件
+    原样拼接进批次文本——解析/audit/段级闸门在展开后的全量文本上执行（字节忠实·MUSE/ACTION 不经主 agent 转述）。
+    路径安全：仅 worlds/{世界}/tmp/ 下的相对文件名。缺失/越界/无 ###MUSE 行（疑似截断）→ 硬错误。
+    暂存文件中的 `###STAGE:` 行会被剥除（段声明归主 agent 批次·子 agent 返回不含段头）。
+    返回 (展开后行列表, 已内联文件路径列表, 错误列表)。"""
+    out: list[str] = []
+    stitched: list[Path] = []
+    errors: list[str] = []
+    tmp_root = (world_dir / "tmp").resolve()
+    for ln in lines:
+        m = re.match(r"^###STITCH:\s*(.+?)\s*$", ln)
+        if not m:
+            out.append(ln)
+            continue
+        name = m.group(1).strip()
+        p = (tmp_root / name).resolve()
+        if tmp_root != p and tmp_root not in p.parents:
+            errors.append(f"[STITCH-ERR] 路径越界（仅限 tmp/ 下相对文件名）: {name}")
+            out.append(ln)
+            continue
+        if not p.is_file():
+            errors.append(f"[STITCH-ERR] 暂存文件不存在: tmp/{name}")
+            out.append(ln)
+            continue
+        text = p.read_text(encoding="utf-8-sig", errors="replace")
+        seg = [s.rstrip("\r") for s in text.split("\n")]
+        if not any(s.startswith("###MUSE:") for s in seg):
+            errors.append(f"[STITCH-ERR] 暂存文件无 ###MUSE 行（疑似截断/空文件——补交后重提）: tmp/{name}")
+            out.append(ln)
+            continue
+        seg = [s for s in seg if not s.startswith("###STAGE:")]
+        out.extend(seg)
+        stitched.append(p)
+        print(f"[STITCH] 已内联: tmp/{name}（{len(seg)} 行·字节忠实）", file=sys.stderr)
+    return out, stitched, errors
+
+
 # ── 文件发现 ──────────────────────────────────────────────────────
 def get_world_dir(world: str) -> Path:
     """世界目录解析统一走 _paths.resolve_world：
@@ -513,17 +551,6 @@ def deep_merge(base: dict, delta: dict) -> dict:
             base[k] = v
     return base
 
-class _LiteralStr(str):
-    """YAML 字面块标量（`|`）——账本 op 内容多行时按原样呈现，不被压成转义单行。"""
-
-
-def _represent_literal(dumper, data):
-    style = "|" if "\n" in str(data) else None
-    return dumper.represent_scalar("tag:yaml.org,2002:str", str(data), style=style)
-
-
-yaml.add_representer(_LiteralStr, _represent_literal)
-
 
 def write_yaml(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -562,21 +589,50 @@ def _write_change_report(file_key: str, old_flat: dict, new_flat: dict) -> list[
     return lines
 
 
-# ── 批次账本（各段 op 索引含内容 + ④段分项·私有取证面）──────────────
-# 定位：每段落盘后的取证面。各段承载 阶段/META/op 索引——逐 op 一条「file.key（APPEND/DELETE/顶回）
-#   → 该 op 写入内容」，回答「本批写了哪些字段、写的是什么、哪些被顶回」。
-#   ④段的 MUSE/ACTION/SCHEDULE 分项另存：这些行不产生状态写入 ops，只存在于当轮上下文
-#   （写盘后即随会话丢失），而行动卡原文是 ⑥作家「事不得增减」的锚点、代价/强度是 W2/audit
-#   的判定对象，丢失则事后不可核验。
-# 落点：scenes/{段所属场景}/.ledger_r{轮次}.{阶段}.{时间戳}.yaml——点前缀=不进 discover_files/read/
+# ── 批次账本（原文 + 注记头·三类读用面）────────────────────────────
+# 定位：每段落盘后的读用面（口径=write_protocol.md「批次账本」）。文件＝HTML 注释注记头
+#   （轮次/场景/阶段/拦截/结构/指针/回填·脚本计算结果）＋本段提交原文逐字（post-stitch）。
+#   原文不删改、不重排：MUSE/ACTION 环序、缩进、空行、行尾空格保持提交时状态——这是
+#   ⑥作家「事不得增减」的锚点、W2/audit 的判定对象，也是审计与恢复的唯一原文副本。
+# 落点：scenes/{段所属场景}/.ledger_r{轮次}.{阶段}.{时间戳}.txt——点前缀=不进 discover_files/read/
 #   任何 LLM 加载面（与 states/.climax_baseline_*.yaml 同约定）；同轮重驱按时间戳生成
-#   第二份不覆盖（与 narrative.r{N}.{ts}.md 同约定）。取证入口=`ledger` 只读子命令。
-def _split_role_line(line: str) -> tuple[str, str]:
-    """拆 `{角色}: {原文}` 行为 (角色, 原文)；无冒号时角色空（键名由调用方补序号）。"""
-    m = re.match(r"^\s*([^:：]+)[:：]\s*(.*)$", str(line or ""))
-    if m:
-        return m.group(1).strip(), m.group(2).strip()
-    return "", str(line or "").strip()
+#   第二份不覆盖（与 narrative.r{N}.{ts}.md 同约定）。唯一读入口=`ledger` 只读子命令。
+_LEDGER_HEADER_OPEN = "<!-- LEDGER"
+_LEDGER_HEADER_CLOSE = "-->"
+_LEDGER_FILE_OPS = ("###FILE:", "###KEY:", "###APPEND:", "###DELETE:", "###STITCH:")
+
+
+def split_ledger_file(text: str) -> tuple[str, str]:
+    """拆账本文件为 (注记头, 正文)。无注记头 → ("", 全文)（旧 .yaml 账本或异常文件）。"""
+    lines = str(text or "").split("\n")
+    if not lines or not lines[0].lstrip().startswith(_LEDGER_HEADER_OPEN):
+        return "", str(text or "")
+    for i in range(1, len(lines)):
+        if lines[i].strip() == _LEDGER_HEADER_CLOSE:
+            return "\n".join(lines[:i + 1]), "\n".join(lines[i + 1:])
+    return "", str(text or "")
+
+
+def filter_ledger_body(text: str) -> str:
+    """默认读面：跳过 ###FILE/###KEY/###APPEND/###DELETE 写入段；保留批次元数据与④段原文。"""
+    out = []
+    keep = True
+    for line in str(text or "").split("\n"):
+        if line.startswith("###"):
+            keep = not line.startswith(_LEDGER_FILE_OPS)
+        if keep:
+            out.append(line)
+    return "\n".join(out).strip("\n")
+
+
+def ledger_world_blocks(fp: Path) -> list:
+    """账本里的 `###WORLD:` 原文块——新 .txt 解析正文；旧 .md/.yaml 兼容。"""
+    text = fp.read_text(encoding="utf-8")
+    if fp.suffix.lower() in (".md", ".txt"):
+        _head, body = split_ledger_file(text)
+        return list(parse_batch_entries(body.split("\n")).get("world") or [])
+    data = yaml.safe_load(text) or {}
+    return list(data.get("世界") or []) if isinstance(data, dict) else []
 
 
 def _ledger_round(world_dir: Path, ctx: dict) -> str:
@@ -627,71 +683,45 @@ def _ledger_round(world_dir: Path, ctx: dict) -> str:
     return cur
 
 
-def write_round_ledger(world_dir: Path, ctx: dict) -> Path | None:
+def write_round_ledger(world_dir: Path, ctx: dict, raw_text: str = "") -> Path | None:
     """段批次落盘成功后写账本（脚本自动·LLM 零动作·零新增标记）。
-    各段存 阶段/META/op 索引（逐 op 一条：`file.key` 标注 APPEND/DELETE/顶回 → 该 op 写入内容）；
-    ④段另存 MUSE/ACTION/SCHEDULE 分项（解析后视图·与 op 内容同源）。
-    无任何内容 → 不建文件。返回落盘路径，未写返回 None。"""
-    muse = ctx.get("muse") or []
-    action = ctx.get("action") or []
-    meta = [str(x) for x in (ctx.get("meta") or [])]
-    schedule = [str(x) for x in (ctx.get("schedule") or [])]
-    blocked = set(ctx.get("blocked") or ())
-    cd_items = [x for x in (ctx.get("cd_items") or []) if isinstance(x, dict)]
-    structural = [x for x in (ctx.get("structural") or []) if isinstance(x, dict)]
-    pointer = [x for x in (ctx.get("pointer") or []) if isinstance(x, dict)]
-    backfill = [str(x) for x in (ctx.get("backfill") or []) if str(x)]
-    op_index = []
-    for _idx, (_kind, _fk, _kp, _content, _append) in enumerate(ctx.get("ops") or []):
-        _mark = "（DELETE）" if _kind == "delete" else ("（APPEND）" if _append else "")
-        if _idx in blocked:
-            _mark += "（顶回）"
-        _body = None if _kind == "delete" else _LiteralStr(str(_content or ""))
-        op_index.append({f"{_fk}.{_kp}{_mark}": _body})
-    if not (muse or action or meta or schedule or op_index or cd_items or structural or pointer or backfill):
+    文件＝注记头（脚本计算的顶回/结构/指针/回填）＋本段提交原文逐字（post-stitch）。
+    原文是唯一权威副本：不解析、不重排、不改写。无原文 → 不建文件。返回路径，未写返回 None。"""
+    raw_text = str(raw_text or "")
+    if not raw_text.strip():
         return None
     scene_dir = get_scene_dir(world_dir)
     if scene_dir is None or not scene_dir.is_dir():
         return None
     stage = str(ctx.get("stage", "") or "").strip() or "维护"
-    data: dict = {"轮次": _ledger_round(world_dir, ctx), "场景": scene_dir.name, "阶段": stage}
-    for key, src in (("MUSE", muse), ("ACTION", action)):
-        # 列表存储（保序＋允许同角色重复）——同角色同窗口多环＝各环原文全存·按序；
-        # 曾用 {角色: 文本} 字典，同角色多环互相覆盖、只剩末环（实测 r9 丢失环1）。
-        items = []
-        for i, line in enumerate(src, 1):
-            role, text = _split_role_line(line)
-            items.append({role or f"（第{i}行）": text})
-        if items:
-            data[key] = items
-    for key, src in (("SCHEDULE", schedule), ("META", meta)):
-        if src:
-            data[key] = src
-    if cd_items:
-        # ① ###CD: 指定块原文留档（取证面）——指定内容不产生写入 op，
-        #   若不在这里留档，跨会话恢复后「当时在等什么」将无处可查。
-        data["指定"] = cd_items
-    if structural:
-        # ② ###STORYLINE: add/rewrite/close/clear 不产生字段 op——原文、
-        #   脚本分配的事件线 ID 与事件线 YAML 块在此留档（取证面）。
-        data["结构动作"] = structural
-    if pointer:
-        # ③ ###BEAT: set/advance/deepen 不产生字段 op——原文与落定后的
-        #   当前事件线/当前拍在此留档（取证面）。
-        data["指针动作"] = pointer
-    if backfill:
-        # 结构动作批末回填的节点落位（承载节拍=SL-XX）——非字段 op。
-        data["回填"] = backfill
-    if op_index:
-        data["op索引"] = op_index
+    round_no = _ledger_round(world_dir, ctx)
+    blocked = set(ctx.get("blocked") or ())
+    structural = [x for x in (ctx.get("structural") or []) if isinstance(x, dict)]
+    pointer = [x for x in (ctx.get("pointer") or []) if isinstance(x, dict)]
+    backfill = [str(x) for x in (ctx.get("backfill") or []) if str(x)]
+    header = [f"轮次: {round_no}", f"场景: {scene_dir.name}", f"阶段: {stage}"]
+    for _idx, (_kind, _fk, _kp, _content, _append) in enumerate(ctx.get("ops") or []):
+        if _idx in blocked:
+            header.append(f"拦截: {_fk}.{_kp}")
+    for _item in structural:
+        _sid = str(_item.get("线", "") or "")
+        header.append(f"结构: {_item.get('动作', '')}" + (f" → {_sid}" if _sid else ""))
+    for _item in pointer:
+        header.append(f"指针: {_item.get('动作', '')} → 当前事件线={_item.get('当前事件线', '')} · 当前拍={_item.get('当前拍', '')}")
+    for _bf in backfill:
+        header.append(f"回填: {_bf}")
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    fp = scene_dir / f".ledger_r{data['轮次'] or '未知'}.{stage}.{ts}.yaml"
+    fp = scene_dir / f".ledger_r{round_no or '未知'}.{stage}.{ts}.txt"
     try:
-        write_yaml(fp, data)
+        with open(fp, "w", encoding="utf-8", newline="") as f:
+            f.write(_LEDGER_HEADER_OPEN + "\n")
+            f.write("\n".join(header) + "\n")
+            f.write(_LEDGER_HEADER_CLOSE + "\n")
+            f.write(raw_text if raw_text.endswith("\n") else raw_text + "\n")
     except Exception as e:
         print(f"[WARN] 账本写入失败（不影响本段落盘结果）: {e}", file=sys.stderr)
         return None
-    print(f"[LEDGER] 账本: {scene_dir.name}/{fp.name}（阶段 {stage} · op {len(op_index)} · 指定 {len(cd_items)} · 结构 {len(structural)} · 指针 {len(pointer)} · 回填 {len(backfill)} · MUSE {len(muse)} · ACTION {len(action)}）", file=sys.stderr)
+    print(f"[LEDGER] 账本: {scene_dir.name}/{fp.name}（阶段 {stage} · 原文 {len(raw_text.splitlines())} 行 · 拦截 {len(blocked)} · 结构 {len(structural)} · 指针 {len(pointer)} · 回填 {len(backfill)}）", file=sys.stderr)
     return fp
 
 # ── CONVERT 核心 ──────────────────────────────────────────────────
@@ -1088,7 +1118,8 @@ def parse_batch_entries(lines):
       beat     : [动作行]——set/deepen/advance（③导演·无 payload）
       action   : [行动卡文本]——④角色阶段产物；首行为三件套+有条件代价，后续缩进行为行动/说话正文（audit ①/①b/⑨ 检查对象）
       schedule : [行动链留痕行]——④角色·时间窗口收敛记录（不落盘·不裁决调度）
-      cd       : [###CD: 指定行]——①戏剧家·事件类载体指定块（七字段一行式·不产生写入 ops；随①批次落盘即视为已登记·⑤场记同轮持久化到 world_state.外部倒计时·phase_dramatist 写入节）"""
+      cd       : [###CD: 指定行]——①戏剧家·事件类载体指定块（七字段一行式·不产生写入 ops；随①批次落盘即视为已登记·⑤场记同轮持久化到 world_state.外部倒计时·phase_dramatist 写入节）
+      world    : [###WORLD: 块原文]——W0（③批次）/ W1·行动 / W1·时间（④批次）·不产生写入 ops·原文入账本"""
     ops = []
     errors = []
     meta_lines = []
@@ -1099,6 +1130,7 @@ def parse_batch_entries(lines):
     schedule_lines = []
     muse_lines = []
     cd_lines = []
+    world_blocks = []
     current_file = None
     current_key = None
     current_append = False
@@ -1106,6 +1138,7 @@ def parse_batch_entries(lines):
     sl_payload = None
     action_block = False
     muse_block = False
+    world_block = False
 
     def flush():
         nonlocal current_file, current_key, current_append, current_content
@@ -1126,6 +1159,8 @@ def parse_batch_entries(lines):
                 action_block = False
             if not line.startswith("###MUSE:"):
                 muse_block = False
+            if not line.startswith("###WORLD:"):
+                world_block = False
         if line.startswith("###STAGE:"):
             sl_payload = None
             stage = line[len("###STAGE:"):].strip()
@@ -1154,6 +1189,10 @@ def parse_batch_entries(lines):
         elif line.startswith("###CD:"):
             sl_payload = None
             cd_lines.append(line[len("###CD:"):].strip())
+        elif line.startswith("###WORLD:"):
+            sl_payload = None
+            world_blocks.append(line[len("###WORLD:"):].strip())
+            world_block = True
         elif line.startswith("###MUSE:"):
             sl_payload = None
             muse_lines.append(line[len("###MUSE:"):].strip())
@@ -1194,9 +1233,12 @@ def parse_batch_entries(lines):
             body_line = line.strip()
             if body_line:
                 muse_lines[-1] = muse_lines[-1].rstrip() + "\n" + body_line
+        elif world_block:
+            # ###WORLD 块续行：保留缩进（YAML 块）
+            world_blocks[-1] = world_blocks[-1].rstrip() + "\n" + line.rstrip()
         elif current_file and current_key:
             # 内容行内嵌标记检测（防拼接 bug）：行内出现批次标记但不在行首 = 上一字段内容被拼接
-            for marker in ("###FILE:", "###KEY:", "###APPEND:", "###DELETE:", "###STORYLINE:", "###BEAT:", "###ACTION:", "###SCHEDULE:", "###STAGE:", "###CD:"):
+            for marker in ("###FILE:", "###KEY:", "###APPEND:", "###DELETE:", "###STORYLINE:", "###BEAT:", "###ACTION:", "###SCHEDULE:", "###STAGE:", "###CD:", "###WORLD:"):
                 if marker in line and not line.lstrip().startswith(marker):
                     errors.append(
                         f"内容行内嵌标记 {marker.strip(':')}（行首无标记）：'{line[:60]}'——疑似上一字段内容与标记拼接（如缺少换行）。"
@@ -1213,7 +1255,7 @@ def parse_batch_entries(lines):
             cd_items.append(_item)
     return {"ops": ops, "errors": errors, "meta": meta_lines, "stage": stage,
             "storyline": storyline_lines, "beat": beat_lines, "action": action_lines, "schedule": schedule_lines,
-            "muse": muse_lines, "cd": cd_lines, "cd_items": cd_items}
+            "muse": muse_lines, "cd": cd_lines, "cd_items": cd_items, "world": world_blocks}
 
 
 META_CLAIM_PREFIXES = ("角色覆盖", "记忆✓", "绑定")
@@ -1570,6 +1612,60 @@ def _focus_region_markers(world_dir: Path) -> list[str]:
     return [mk for mk in markers if mk]
 
 
+def _parse_pov_name(world_dir: Path) -> str:
+    """从 world_state.叙事约定 解析 POV 角色名（统一口径·cast 基线/角色名集合/区域一致性三处共用）。
+
+    规范写法：POV={角色档案名}({视角标签})，如 `POV=Renato(第三人称有限视角)`。
+    兼容旧写法：视角标签在前（`游客(Guest)`）、括号内混入玩家标记（`我（PC）…`）。
+    判据：括号外/括号内候选与已建角色名全等优先；否则取包含已建角色名最长者；
+    都未命中取括号外文本。无 POV 段返回空串（调用方按各自规则回退）。"""
+    try:
+        ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:
+        return ""
+    if not isinstance(ws, dict):
+        return ""
+    mm = re.search(r"POV\s*=\s*([^；;\n]*)", str(ws.get("叙事约定", "") or ""))
+    if not mm:
+        return ""
+    seg = mm.group(1).strip()
+    outer = re.sub(r"[（(][^（）()]*[)）]", "", seg).strip()
+    parens = re.findall(r"[（(]([^（）()]+)[)）]", seg)
+    inner = parens[0].strip() if parens else ""
+    known = []
+    for _fp in sorted((world_dir / "characters").glob("CHAR_*.md")):
+        _nm = _fp.stem[len("CHAR_"):].strip()
+        if _nm and _nm not in known:
+            known.append(_nm)
+    for _fp in sorted((world_dir / "states").glob(f"{CHAR_STATE_PREFIX}*{CHAR_STATE_SUFFIX}")):
+        _nm = _fp.stem[len(CHAR_STATE_PREFIX):-len(CHAR_STATE_SUFFIX)].strip()
+        if _nm and _nm not in known:
+            known.append(_nm)
+    known = [n.replace("_", " ") for n in known]
+
+    def _exact(tok: str) -> str:
+        t = _norm_char_key(tok)
+        hits = [n for n in known if _norm_char_key(n) == t] if t else []
+        return hits[0] if len(hits) == 1 else ""
+
+    def _contains(tok: str) -> str:
+        t = _norm_char_key(tok)
+        if not t:
+            return ""
+        hits = [n for n in known if _norm_char_key(n) and _norm_char_key(n) in t]
+        return max(hits, key=lambda x: len(_norm_char_key(x))) if hits else ""
+
+    for tok in (outer, inner):
+        hit = _exact(tok)
+        if hit:
+            return hit
+    for tok in (outer, inner):
+        hit = _contains(tok)
+        if hit:
+            return hit
+    return outer or inner
+
+
 def _scene_cast_baseline(world_dir: Path) -> set:
     """本场景应出现的角色基线（precheck 义务区 / gate keeper cast 覆盖 共用，单一来源）。
 
@@ -1582,25 +1678,16 @@ def _scene_cast_baseline(world_dir: Path) -> set:
        在世界的角色不视为本场缺席），只入 precheck §3 待物化清单（④物化）。
     判据完全复用 _char_timeline_preset / _focus_region_node，不新增机制。"""
     baseline = set()
-    # POV（用户角色·直接从 world_state 叙事约定解析，避免依赖 existing 上下文）
-    try:
-        _ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
-        _pov = re.search(r"POV\s*=\s*([^；;\n]*)", str(_ws.get("叙事约定", "") or ""))
-        if _pov:
-            _pov_tok = _pov.group(1).strip()
-            # 优先取括号内实际角色名（如 `游客(Guest)` → Guest；`游客` 是视角标签非角色名）
-            _paren = re.search(r"[（(]([^（）()]+)[)）]", _pov_tok)
-            _pov_name = (_paren.group(1).strip() if _paren else _pov_tok.split("(")[0].strip())
-            if _pov_name:
-                baseline.add(_pov_name.replace("_", " "))
-        else:
-            for _cfp in world_dir.glob("characters/CHAR_Guest*.md"):
-                _n = _cfp.stem[len("CHAR_"):].strip().replace("_state", "").strip()
-                if _n:
-                    baseline.add(_n.replace("_", " "))
-                    break
-    except Exception:
-        pass
+    # POV（用户角色·统一解析见 _parse_pov_name；无 POV 段回退 CHAR_Guest*）
+    _pov_name = _parse_pov_name(world_dir)
+    if _pov_name:
+        baseline.add(_pov_name.replace("_", " "))
+    else:
+        for _cfp in world_dir.glob("characters/CHAR_Guest*.md"):
+            _n = _cfp.stem[len("CHAR_"):].strip().replace("_state", "").strip()
+            if _n:
+                baseline.add(_n.replace("_", " "))
+                break
     # 调度单四层角色（导演已声明的画面成员）
     baseline.update(_schedule_cast_roles(world_dir))
     # conflicts 关联角色：仅当「当前时刻物理在本场」才强制入 cast 义务——
@@ -1969,29 +2056,16 @@ def _canonicalize_char_ops(ops, world_dir, existing):
 
 
 def _pov_role_names(world_dir: Path, existing: dict) -> set:
-    """用户角色名集合（POV 定位·与 _region_consistency 同源）：world_state.叙事约定 POV=… 优先·
-    括号内名/token 逐一归一到已知状态名·命中即收；读不到回退 CHAR_Guest* 首个。
+    """用户角色名集合（POV 定位·与 _region_consistency / _scene_cast_baseline 同源）：
+    _parse_pov_name 统一解析后归一到已知状态名；读不到回退 CHAR_Guest* 首个。
     供角色段缺 ACTION 豁免与调度单覆盖豁免（第二人称无指令可无决策无行动·不代笔）。"""
-    try:
-        ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
-    except Exception:
-        ws = {}
-    if not isinstance(ws, dict):
-        ws = {}
     known = set(_known_char_names(world_dir, existing))
     names = set()
-    mm = re.search(r"POV\s*=\s*([^；;\n]*)", str(ws.get("叙事约定", "") or ""))
-    if mm:
-        seg = mm.group(1)
-        cands = re.findall(r"[（(]([^（）()]+)[)）]", seg) + [t for t in re.split(r"[·,，、\s]+", seg) if t]
-        for c in cands:
-            c = c.strip()
-            if not c:
-                continue
-            canon = _canonical_role_label(c, world_dir, existing)
-            if canon in known:
-                names.add(canon)
-                break
+    pov = _parse_pov_name(world_dir)
+    if pov:
+        canon = _canonical_role_label(pov, world_dir, existing)
+        if canon in known:
+            names.add(canon)
     if not names:
         guests = sorted((world_dir / "states").glob(f"{CHAR_STATE_PREFIX}Guest*{CHAR_STATE_SUFFIX}"))
         if guests:
@@ -2086,7 +2160,7 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
         #   ·world_map.已探索区域.{区域}）内容必须为 YAML 映射——多行字符串会被当字符串写入=读取端（reset-cycle 豁免/④b 覆盖判定/validate 8b）读不到。
         #   判据与 write_one 实际写入对齐：多行且 safe_load 为 dict → 写入 dict（放行）；单行/列表/解析失败 → 写入字符串（顶回）
         if len(key_path) == 2 and (
-                (file_key == "world_state" and key_path[0] in ("维护名单", "时间线", "外部倒计时"))
+                (file_key == "world_state" and key_path[0] in ("维护名单", "时间线", "外部倒计时", "世界进程"))
                 or (file_key == "world_map" and key_path[0] == "已探索区域")):
             _will_be_dict = False
             if "\n" in content:
@@ -2221,10 +2295,10 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
 
         # ⑦ world_state 键表外字段（软性警告——无语义定义的漂移字段）
         if file_key == "world_state" and key_path:
-            WS_TOP_KEYS = {"焦点场景", "轮次", "时间", "外部倒计时", "全局标记", "时间线", "维护名单", "叙事约定"}
+            WS_TOP_KEYS = {"焦点场景", "轮次", "时间", "外部倒计时", "全局标记", "时间线", "维护名单", "世界进程", "叙事约定"}
             WS_TIME_KEYS = {"基准时间", "具体时间", "时间流速比", "前情描述"}
             if key_path[0] not in WS_TOP_KEYS:
-                soft.append((idx, f"world_state.{key_path_str}: 未知顶层键（键表: 焦点场景/轮次/时间/外部倒计时/全局标记/时间线/维护名单/叙事约定）"))
+                soft.append((idx, f"world_state.{key_path_str}: 未知顶层键（键表: 焦点场景/轮次/时间/外部倒计时/全局标记/时间线/维护名单/世界进程/叙事约定）"))
             elif len(key_path) >= 2 and key_path[0] == "时间" and key_path[1] not in WS_TIME_KEYS:
                 soft.append((idx, f"world_state.{key_path_str}: 未知时间子键（键表: 基准时间/具体时间/时间流速比/前情描述）"))
             elif len(key_path) >= 2 and key_path[0] == "地点":
@@ -2294,7 +2368,7 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
                 if key_path[0] not in CHAR_STATE_KEYS:
                     hard.append((idx, f"{file_key}.{key_path_str}: CHAR_state 顶层键必须在键表内（当前 '{key_path[0]}'）——疑似 FILE 标记错位/字段写入错误文件"))
             elif file_key == "scene_state":
-                SCENE_STATE_KEYS = {"核心状态", "场景时间线", "物理锚点", "道具", "关键场景信息", "出场角色摘要"}
+                SCENE_STATE_KEYS = {"核心状态", "场景时间线", "物理锚点", "道具", "关键场景信息", "群像态势", "出场角色摘要"}
                 if key_path[0] not in SCENE_STATE_KEYS:
                     hard.append((idx, f"{file_key}.{key_path_str}: scene_state 顶层键必须在键表内（当前 '{key_path[0]}'）——疑似 FILE 标记错位/字段写入错误文件"))
             elif file_key == "direction":
@@ -2488,6 +2562,8 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
                           (has_scene_timeline or _continue_round, "场记批应含 scene_state.场景时间线 追加")):
             if not flag:
                 soft.append((-1, msg + "——查询轮豁免"))
+        if not any("世界提交" in str(m) for m in meta_lines):
+            soft.append((-1, "场记批缺 `###META: 世界提交✓(W0✓/W1✓/W1时间✓)`——世界提交留痕缺失（K7·phase_keeper「世界提交」）"))
         # 场景基线 cast 覆盖硬拦（转场/新场景入画·与 precheck 义务区同源 _scene_cast_baseline）
         #   触发（任一）：① direction.转场.目标场景 非空；② 本批写 scene_card；
         #   ③ 入场帧批——本批写 scene_state.场景时间线 且盘上该字段为空（场景创建后/重置后首条剧情
@@ -2730,6 +2806,21 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
             1 for _kind, _file_key, _key_path, _content, _append in ops
             if _kind == "write" and _file_key.startswith(CHAR_STATE_PREFIX) and _file_key.endswith("_state")
         )
+        # 世界结算对应（world_dynamics.md §4/§7）：每个 ACTION 至少一条 W1·行动；每批恰好一条 W1·时间。
+        _world_blocks = [str(x) for x in (ctx.get("world") or [])]
+        _w1_actions = [b for b in _world_blocks if str(b).startswith("W1·行动")]
+        _w1_time = [b for b in _world_blocks if str(b).startswith("W1·时间")]
+        if action_lines and len(_w1_actions) < len(action_lines):
+            hard.append((-1, f"###ACTION 数({len(action_lines)}) > ###WORLD: W1·行动 数({len(_w1_actions)})——每个 ACTION 须有一条 W1·行动"))
+        if len(_w1_time) != 1:
+            hard.append((-1, f"###WORLD: W1·时间 须每批恰好 1 条（当前 {len(_w1_time)}）——链收敛后写；无后果写 时间后果✓(无)"))
+        _action_role_set = {_canonical_role_label(r, world_dir, existing) for r in _action_roles(action_lines)}
+        for _b in _w1_actions:
+            _m_w = re.search(r"^行动:\s*([^\n·|]+)", _b, re.M)
+            if not _m_w:
+                hard.append((-1, "###WORLD: W1·行动 缺 `行动:` 行——须引用对应 ACTION 的角色与首行动作"))
+            elif _m_w.group(1).strip() not in _action_role_set:
+                soft.append((-1, f"###WORLD: W1·行动 的 行动='{_m_w.group(1).strip()}' 未匹配本批 ACTION 角色——核对对应关系"))
         if not action_lines and not _char_writes:
             hard.append((-1, "角色批既无 ###ACTION 行动卡也未更新任何 CHAR_state——④角色层零产出（焦内活跃角色即兴/焦外自推演至少落其一）"))
         elif ops and not action_lines and has_char_op:
@@ -2895,7 +2986,7 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
             # ⑬g2 顺序与多环（phase_actor 职责2 行动环·顺序段逐环列出）：解析顺序段
             #     `名(环N[·受影响:渠道|·自环][·零卡])` 序列；`名(环1→环2)` 合并写法解析不出足数
             #     条目，撞下条条目数检查（报错指向展开格式）。零卡环（无 ACTION·留 MUSE）照列·标 `·零卡`，
-            #     **可出现在任意位置**——零卡＝该环无 ACTION·**不结束走环**（phase_actor 收敛核对）。
+            #     **可出现在任意位置**·零卡环不携带耗时、只为等待与让位留痕。
             _seq_text = " ".join(str(_s) for _s in ctx.get("schedule") or [])
             _seq_part = _seq_text.split("收敛", 1)[0]
             _rings_by_role = {}
@@ -2930,20 +3021,20 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
                     if _n >= 2 and not _src and not _is_self:
                         hard.append((-1, f"角色 {_r} 的 ###SCHEDULE 顺序段环{_n}条目缺输入来源（续环须标 `·受影响:渠道` 或 `·自环`·见 phase_actor 行动链留痕）"))
                         break
-            # ⑬g3 收敛可验（phase_actor 闸门·收敛可验）：收敛段逐角色**两项**表态（窗口否/是·待用户否/是）；
-            #     范围＝调度单焦内活跃角色 ∪ 有 ACTION 角色（含 POV——第二人称的收敛理由固定为「待用户是」·
-            #     视角约定使然：其行动只能来自用户输入，无 ACTION 锚点）。只验留痕格式与脚本可核项。
+            # ⑬g3 收敛留痕（phase_actor 闸门·收敛留痕）：收敛段记本批链停出口（窗口耗尽／全员零卡）；
+            #     不设逐角色表态（phase_actor 链收敛）。
             _conv_tail = ""
             for _s in ctx.get("schedule") or []:
                 _ss = str(_s)
                 if "收敛" in _ss:
                     _conv_tail += _ss.split("收敛", 1)[1]
-            _conv_segs = {}
-            for _part in re.split(r"[／/]", _conv_tail):
-                _cm = re.match(r"^\s*([^=／/]+?)\s*=\s*(.+)$", _part.strip(), re.DOTALL)
-                if _cm and _cm.group(1).strip():
-                    _conv_segs.setdefault(_canonical_role_label(_cm.group(1).strip(), world_dir, existing), _cm.group(2).strip())
-            # ⑬g3a 窗口同口径导出（phase_actor 收敛核对·窗口耗尽）：与 _window_status/precheck 同源；
+            # ⑬g3a0 第二人称口径（可续环分母·⑬i MUSE 下限共用）：叙事约定单次读取。
+            try:
+                _ws_narr = str((yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}).get("叙事约定", "") or "")
+            except Exception:
+                _ws_narr = ""
+            _second_person = "第二人称" in _ws_narr
+            # ⑬g3a 窗口同口径导出（phase_actor 链收敛·窗口耗尽）：与 _window_status/precheck 同源；
             #      本批已产耗时＝###ACTION 卡 `耗时:` 合计（④ 跑在 ⑤ 之前·世界时间未推进）。
             _bm_w, _el_w, _re_w, _exh_w = _window_status(world_dir)
             _batch_min = 0
@@ -2956,52 +3047,23 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
                         pass
             _remain_after = (_re_w - _batch_min) if _re_w is not None else None
             _win_exhausted_now = (_remain_after <= 0) if _remain_after is not None else None
-            try:
-                _ws_narr_g = str((yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}).get("叙事约定", "") or "")
-            except Exception:
-                _ws_narr_g = ""
-            _second_person_g = "第二人称" in _ws_narr_g
-            _act_text_g, _muse_text_g = {}, {}
-            for _ln_g in ctx.get("action") or []:
-                _am_g = re.match(r"^\s*([^:|：]+)[:：]\s*(.*)$", str(_ln_g), re.DOTALL)
-                if _am_g and _am_g.group(1).strip():
-                    _c_g = _canonical_role_label(_am_g.group(1).strip(), world_dir, existing)
-                    _act_text_g[_c_g] = (_act_text_g.get(_c_g, "") + _am_g.group(2)).strip()
-            for _ln_g in ctx.get("muse") or []:
-                _mm_g = re.match(r"^\s*([^:|：]+)[:：]\s*(.*)$", str(_ln_g), re.DOTALL)
-                if _mm_g and _mm_g.group(1).strip():
-                    _c_g = _canonical_role_label(_mm_g.group(1).strip(), world_dir, existing)
-                    _muse_text_g[_c_g] = (_muse_text_g.get(_c_g, "") + _mm_g.group(2)).strip()
-            # 范围＝调度单焦内活跃 ∪ 有 ACTION 角色（焦外/背景角色走自推演·不属行动环·不表态）
-            _conv_scope = {_canonical_role_label(_a, world_dir, existing) for _a in _active_roles} | _action_roles_canonical
-            for _r in sorted(_conv_scope):
-                _conc = _conv_segs.get(_r, "")
-                if not _conc:
-                    hard.append((-1, f"角色 {_r} 缺 ###SCHEDULE 收敛段逐角色表态（窗口否/是·待用户否/是·见 phase_actor 闸门「收敛可验」）"))
-                    continue
-                _miss = [_t for _t in ("窗口", "待用户") if not re.search(_t + r"\s*(否|是)", _conc)]
-                if _miss:
-                    hard.append((-1, f"角色 {_r} 的收敛段表态缺项（缺: {'、'.join(_miss)}·须窗口否/是·待用户否/是）"))
-                    continue
-                # ⑬g3b 窗口自报核（phase_actor 收敛核对·窗口耗尽）：脚本未耗尽 ⇒ 不得判「窗口是」
-                if re.search(r"窗口\s*是", _conc) and _win_exhausted_now is False:
-                    hard.append((-1, f"角色 {_r} 收敛段判「窗口是」（耗尽），但脚本按同口径算出本批后剩余≈{_remain_after}分钟（未耗尽）——自报与脚本不符（phase_actor 收敛核对·窗口耗尽）"))
-                # ⑬g3c 待用户核（phase_actor 收敛核对·待用户新行动）：第二人称 POV 免锚点（其行动只能来自
-                #      用户输入·无 ACTION 可锚）；其余角色须有所指且本批 MUSE 有等候明示（等/待/候·
-                #      等候状态只写 MUSE·ACTION 正文不写等待姿势）。
-                if re.search(r"待用户\s*是", _conc):
-                    if _second_person_g and _norm_char_key(_r) in _pov_norm:
-                        pass
-                    else:
-                        if "等" not in _conc:
-                            hard.append((-1, f"角色 {_r} 的收敛段判待用户是却无所指（须写出等用户角色的什么行动·见 phase_actor 待用户新行动）"))
-                            continue
-                        if not re.search(r"[等待候]", _muse_text_g.get(_r, "")):
-                            hard.append((-1, f"角色 {_r} 的收敛段判待用户是，但本批其 MUSE 无等候明示（等/待/候·须与所指一致；等候状态不写进 ACTION 正文·见 phase_actor 待用户新行动）"))
-                # ⑬g3d 链收敛闭合（phase_actor 链收敛·两条件封闭）：两项皆否＝该角色本应续环 ⇒ 只可能由窗口耗尽收束
-                _all_no = all(re.search(_t + r"\s*否", _conc) for _t in ("窗口", "待用户"))
-                if _all_no and _win_exhausted_now is False:
-                    hard.append((-1, f"角色 {_r} 收敛段判「窗口否·待用户否」（两条件皆否＝该角色本应续环），但脚本算出本批后本轮窗口仍剩≈{_remain_after}分钟（未耗尽）——链收敛不成立：续环缺失或收敛理由不成立（见 phase_actor 链收敛）"))
+            # ⑬g3a2 全员末环零卡（phase_actor 链收敛·第二出口）：顺序段每个**可续环**角色的末条环条目皆标零卡。
+            #      来源：零卡环不携带耗时，纯零卡链到不了窗口耗尽（单条件死锁）。
+            #      可续环＝排除第二人称 POV 用户角色——其行动由用户输入给出（无输入不入链·phase_actor
+            #      POV 用户角色），入链时只有一环且不可能再产生下一环把它变成零卡；计入分母=出口恒假。
+            _continuable = {r: e for r, e in _rings_by_role.items()
+                            if not (_second_person and _norm_char_key(r) in _pov_norm)}
+            _all_last_zero = bool(_continuable) and all(
+                sorted(_ents)[-1][3] for _ents in _continuable.values() if _ents)
+            # ⑬g3b 出口与判定一致（phase_actor 链收敛·两条件）
+            if not _conv_tail.strip():
+                hard.append((-1, "角色批 ###SCHEDULE 缺收敛段（须记链停出口·见 phase_actor 行动链留痕）"))
+            elif "窗口耗尽" in _conv_tail and _win_exhausted_now is False:
+                hard.append((-1, f"收敛段记「窗口耗尽」，但脚本按同口径算出本批后剩余≈{_remain_after}分钟（未耗尽）——与脚本不符（phase_actor 链收敛）"))
+            elif "全员零卡" in _conv_tail and not _all_last_zero:
+                hard.append((-1, "收敛段记「全员零卡」，但顺序段并非全部**可续环**角色（排除第二人称 POV 用户角色）末环皆标零卡——与顺序段不符（phase_actor 链收敛）"))
+            elif "窗口耗尽" not in _conv_tail and "全员零卡" not in _conv_tail:
+                hard.append((-1, "角色批 ###SCHEDULE 收敛段未记链停出口（须为「窗口耗尽」/「全员零卡」·见 phase_actor 链收敛）"))
         # ⑬h 轨迹 APPEND（有 ACTION 角色本批须含连续行动轨迹 APPEND·⑬d 意图循环门依赖轨迹文本·无轨迹=门静默）。
         _trace_roles = set()
         for _kind, _file_key, _key_path, _content, _append in ops:
@@ -3021,11 +3083,7 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
         #     合法产出（配比见 actor_decision.md「心声·总览」），此线只捞「整段没走」的那种；
         #     仅豁免第二人称 POV（用户转写·短合法）；第一/三人称 POV 命中即失忆整改（提示禁"扩写心声"）。
         #     底线值存于本处常量·一律不写进面向 LLM 的文本（文档侧只给配比、不给数字）。
-        try:
-            _ws_narr = str((yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}).get("叙事约定", "") or "")
-        except Exception:
-            _ws_narr = ""
-        _second_person = "第二人称" in _ws_narr
+        #     第二人称口径 _second_person 已在 ⑬g3a0 读取（上方同段）。
         _muse_text = {}
         for _ml in ctx.get("muse") or []:
             _mm = re.match(r"^\s*([^:|：]+)[:：]\s*(.*)$", str(_ml), re.DOTALL)
@@ -3159,36 +3217,8 @@ def check_batch(ops, world_dir, ctx=None, enforce_scene_dir=True, force=False, v
                 if _pos_region_node(world_dir, _content) is not None:
                     continue
                 hard.append((-1, f"角色状态 {_file_key}.位置 值非法: '{str(_content).strip()}'——必须为 regions/ 目录树节点后缀路径（角色认知根开始·剥括号注后须命中 REGION 节点·如 Sweetwater/Main Street·见 keys.md「位置」）；POV 跨区域时先走场景切换（scene_management §移动场景协议）再写位置"))
-        # ⑬ 计划-动作一致性（值域化·phase_actor/keys 同步）：覆盖源＝actor_decision.md D3 长期计划巡检 判定（角色判断），
-        #     轨迹 `计划变化` 是本轮**记录**（不驱动覆盖）——gate 只做双向一致性核对：
-        #     记 `调整` 却未覆盖 → 拦；本轮有轨迹却覆盖而未记 `调整` → 拦。
-        #     例外：首次建立 decision.当前计划（盘上旧值为空/模板占位）→ 放行——骨架物化规则要求同批必写首条轨迹，
-        #     此时「覆盖而未记调整」是规则的必然结果，不是违规。
-        _plan_changed, _plan_overwritten, _has_trace = set(), set(), set()
-        for _kind, _file_key, _key_path, _content, _append in ops:
-            if _kind != "write" or not (
-                    _file_key.startswith(CHAR_STATE_PREFIX) and _file_key.endswith("_state")):
-                continue
-            if _append and _key_path == "连续行动轨迹":
-                _has_trace.add(_norm_char_key(_file_key))
-                if re.search(r"计划变化\s*:\s*调整", _content):
-                    _plan_changed.add(_norm_char_key(_file_key))
-            elif _key_path == "decision.当前计划":
-                _plan_overwritten.add(_norm_char_key(_file_key))
-        _missing_plan = _plan_changed - _plan_overwritten
-        if _missing_plan:
-            hard.append((-1, f"轨迹标记计划已调整（计划变化: 调整——）但未覆盖 decision.当前计划: {sorted(_missing_plan)}——计划改变须同批覆盖当前计划"))
-        _missing_trace = (_plan_overwritten & _has_trace) - _plan_changed
-        if _missing_trace:
-            # 首次建立放行：盘上 decision.当前计划 为空/模板占位 → 本轮是首次建立，不是「覆盖既有计划」
-            _old_plan = {}
-            for _nm, _dt in _load_char_states(world_dir):
-                _dec = _dt.get("decision") if isinstance(_dt, dict) else None
-                _old_plan[_norm_char_key(f"{CHAR_STATE_PREFIX}{_nm}_state")] = (
-                    _dec.get("当前计划") if isinstance(_dec, dict) else None)
-            _missing_trace = {k for k in _missing_trace if not _is_template_value(_old_plan.get(k))}
-        if _missing_trace:
-            hard.append((-1, f"覆盖了 decision.当前计划 但本轮轨迹 计划变化 未记「调整」: {sorted(_missing_trace)}——覆盖与记录须同批一致；轨迹写 `计划变化: 调整——客观概括`"))
+        # ⑬ 计划-动作一致性：已删除——计划进度改为写卡顺序（当前行动换到下一步时同批写 当前计划），
+        #     不再用 `计划变化` 标签双向核对。
         # ⑬d 意图循环拦截（phase_actor 僵持再评估·机核判据=未完成意图字符串）：
         #   本轮轨迹 未完成意图 与状态文件最近 2 条（上轮/上上轮）完全相同 → 连续 3 轮同意图 → 拦。
         #   放行=本轮意图与任一历史不同；动作词/幅度换皮绕不过意图字符串；焦外轻量（无轨迹）不查。
@@ -3766,7 +3796,12 @@ def cmd_write_raw(world_dir: Path, extra: list[str], batch: bool = False, append
         if resume_from is not None:
             print("[OK] --resume-from 仅作用于段切片·段内原子性与非幂等语义不变（段号按原始批次 1 起始计）", file=sys.stderr)
         raw_stdin = _read_input_utf8(input_file)
-        lines = raw_stdin.split("\n")
+        lines, _stitched_files, _stitch_errors = _expand_stitch_lines(raw_stdin.split("\n"), world_dir)
+        if _stitch_errors:
+            for _e in _stitch_errors:
+                print(_e, file=sys.stderr)
+            print("[BATCH-FAIL] STITCH 展开失败——零副作用退出（补交暂存文件后重提·任何段未执行）", file=sys.stderr)
+            sys.exit(1)
 
         def run_batch_segment(seg_lines, seg_no, applied_ops, new_line_ids):
             lines = seg_lines
@@ -3980,7 +4015,6 @@ def cmd_write_raw(world_dir: Path, extra: list[str], batch: bool = False, append
                 _structural_items.append({
                     "动作": f"###STORYLINE: {action}",
                     "线": _sl_id,
-                    "内容": _LiteralStr(stdin_text or ""),
                 })
                 applied_ops.append((seg_no, f"###STORYLINE: {action}"))
             for action in ctx["beat"]:
@@ -4071,7 +4105,7 @@ def cmd_write_raw(world_dir: Path, extra: list[str], batch: bool = False, append
             ctx["structural"] = _structural_items
             ctx["pointer"] = _pointer_items
             ctx["backfill"] = _backfilled_all
-            write_round_ledger(world_dir, ctx)
+            write_round_ledger(world_dir, ctx, "\n".join(lines))
             # 结构/指针落盘结果置于收尾（tail 可见·无需重放批次确认）
             if ctx["storyline"] or ctx["beat"]:
                 print("[OK] ###STORYLINE/###BEAT 已自动执行（storylines 结构 / direction 指针·本轮事件线动作）", file=sys.stderr)
@@ -4144,6 +4178,13 @@ def cmd_write_raw(world_dir: Path, extra: list[str], batch: bool = False, append
                     print(f"[OK] 批次文本已清理: {input_file}")
                 except OSError as e:
                     print(f"[WARN] 批次文本清理失败（不影响落盘结果）: {input_file}（{e}）", file=sys.stderr)
+            # STITCH 暂存文件用后即删（同款语义——全部段落盘成功才清理）
+            for _sp in _stitched_files:
+                try:
+                    _sp.unlink()
+                    print(f"[OK] STITCH 暂存已清理: {_sp.name}")
+                except OSError as e:
+                    print(f"[WARN] STITCH 暂存清理失败（不影响落盘结果）: {_sp}（{e}）", file=sys.stderr)
             quick_validate_summary(world_dir)  # 写入后自动触发轻量校验（每轮必跑·全批一次）
             if _keeper_round:
                 # 轮完整性收尾（场记批自动附跑·仅报告不拦截）：FAIL=按 phase_keeper 修复或上报
@@ -4329,10 +4370,10 @@ def cmd_scan(world_dir: Path, extra: list[str], live_only: bool = False):
             # 默认全仓（含历史轮转文件——残留可能藏在旧 narrative）
             pass
         else:
-            # --live: 排除历史轮转归档（narrative 轮转 + 批次原文账本 .ledger_r*.yaml）与 archive 目录
+            # --live: 排除历史轮转归档（narrative 轮转 + 批次原文账本 .ledger_r*）与 archive 目录
             if re.search(r"narrative\.\d{8}_\d{6}\.md$", fp.name) or re.search(r"narrative\.r\d+\.\d{8}_\d{6}\.md$", fp.name):
                 continue
-            if re.match(r"\.ledger_r.*\.yaml$", fp.name):
+            if re.match(r"\.ledger_r.*\.(yaml|md|txt)$", fp.name):
                 continue
             if "archive" in fp.parts:
                 continue
@@ -4752,13 +4793,26 @@ def _split_narr_sentences(text: str) -> list[str]:
 
 
 def _check_writer_repetition(raw: str, world_dir: Path) -> list[str]:
-    """W5 复读机械拦截：本轮正文 vs 最近 3 个叙事轮转文件。
-    整句原文复用 ≥2 句，或长分句（连续 15 字）复用 ≥3 处 → 拦截。
+    """W5 复读机械拦截：本轮正文 vs 历史叙事轮转文件（**排除同轮版本**——同轮重写是老规则的合法恢复动作，不算复用）。
+    基线＝最近 3 个「轮次 < 当前轮」的 narrative.r{n}.*.md；整句原文复用 ≥2 句，或长分句（连续 15 字）复用 ≥3 处 → 拦截。
     循环世界合法重复（短称谓/专名）因短句过滤与阈值不受影响；史料不足（<1 个旧文件）跳过。"""
     scenes_dir = world_dir / "scenes"
     if not scenes_dir.is_dir():
         return []
-    cands = sorted(scenes_dir.glob("*/narrative.r*.*.md"), key=lambda p: p.stat().st_mtime)
+    try:
+        _ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
+        _cur_round = int(str(_ws.get("轮次", "0")).strip() or 0)
+    except Exception:
+        _cur_round = 0
+    def _round_of(p: Path) -> int:
+        m = re.search(r"\.ledger_r(\d+)\.", p.name) or re.search(r"narrative\.r(\d+)\.", p.name)
+        try:
+            return int(m.group(1)) if m else 0
+        except Exception:
+            return 0
+    cands = [p for p in scenes_dir.glob("*/narrative.r*.*.md")
+             if _round_of(p) < _cur_round]
+    cands.sort(key=lambda p: (_round_of(p), p.stat().st_mtime))
     if not cands:
         return []
     prev_files = cands[-3:]
@@ -4837,7 +4891,7 @@ def cmd_gate(world_dir: Path, extra: list[str], check_mode: bool = False, input_
             "A3 认知上限: 循环档位速查（脚本/漂移/觉醒/变质·元视角禁令）",
             "A4 用户角色: 行动资格=仅用户输入·禁引擎代笔定性抉择",
             "A5 记忆: 入锚记下来（actor_decision.md 写入节）+ 角色覆盖/记忆✓ 留痕",
-            "A6 计划-动作一致性: 覆盖源＝actor_decision.md D3 长期计划巡检 判定；轨迹 计划变化 是本轮记录——记「调整」却未覆盖、或覆盖而未记「调整」= 拦",
+            "A6 计划进度（人工审计）：当前计划 的当前步与 当前行动 同一步；换到下一步时同批已改计划；不再用 计划变化 标签双向核",
             "A11 偏离结算存在性: APPEND 偏离登记 → 同批写 压力水平/防御有效性（自主性=变质 除外）；只验写入存在，不验档位（gate ⑬g·actor_decision D1/D5）",
             "A12 偏离判定覆盖（G4）: precheck §1b 名单全员写 偏离判定✓(全名=结论)；声明偏离/累积偏离者同批有同轮次 偏离登记 APPEND；入口 ∈ 档位允许值（贴线档=价值底线触发|觉醒判定；自主档=自主档）",
         ],
@@ -4849,7 +4903,7 @@ def cmd_gate(world_dir: Path, extra: list[str], check_mode: bool = False, input_
             "K5 Single Writer: 场记批不写 CHAR_state（角色意志文件·唯一写者=④角色）",
         ],
         "writer": [
-            "W1 POV 过滤: 单镜头·只写 POV 感知与身体显影·他人内心与意图不入文·焦外不进正文",
+            "W1 POV 过滤: 单镜头·只写 POV 知道/认得的信息·他人内心与意图不入文·焦外不进正文",
             "W2 代价在纸上 + 特异性（换人测试·复读机械拦截见 --check）",
             "W3 一致性: 卡里记的事不得增减·怎么讲全归作家（事实和动作顺序不得改变·叙事不得逐条照抄 ACTION 元数据·台词以 ACTION 正文所载内容为事实来源·作家负责最终落字）·行为偏移落地不解释来源·情绪须留可观察下游（判据＝读者能否自己看出来）",
             "W4 锚点约束: 元素/人物存在性（代码化核对）",
@@ -5558,11 +5612,11 @@ def cmd_validate(world_dir: Path) -> int:
         try:
             ws = yaml.safe_load(ws_fp.read_text(encoding="utf-8"))
             if isinstance(ws, dict):
-                WS_TOP_KEYS = {"焦点场景", "轮次", "时间", "外部倒计时", "全局标记", "时间线", "维护名单", "叙事约定"}
+                WS_TOP_KEYS = {"焦点场景", "轮次", "时间", "外部倒计时", "全局标记", "时间线", "维护名单", "世界进程", "叙事约定"}
                 WS_TIME_KEYS = {"基准时间", "具体时间", "时间流速比", "前情描述"}
                 for k in ws:
                     if k not in WS_TOP_KEYS:
-                        warnings.append(f"world_state.yaml: 未知顶层键 '{k}'（键表: 焦点场景/轮次/时间/外部倒计时/全局标记/时间线/维护名单/叙事约定）")
+                        warnings.append(f"world_state.yaml: 未知顶层键 '{k}'（键表: 焦点场景/轮次/时间/外部倒计时/全局标记/时间线/维护名单/世界进程/叙事约定）")
                 # 旧键提示（2026-09-18 改名：重置记录 → 维护名单·不留兼容别名·读取端已全部改新键）
                 if "重置记录" in ws:
                     warnings.append("world_state.yaml: 顶层键『重置记录』已改名为『维护名单』——请整表改名（旧键不被读取·周期重置判定将失效）")
@@ -5951,7 +6005,7 @@ def cmd_validate(world_dir: Path) -> int:
                 if _plan:
                     _done = len(re.findall(r"[✓✗]", _plan))
                     if len(_plan) > PLAN_CONDENSE_LIMIT or _done > PLAN_DONE_ITEM_LIMIT:
-                        warnings.append(f"{cname}: decision.当前计划 {len(_plan)} 字/{_done} 个完成标记 > 告警线（{PLAN_CONDENSE_LIMIT} 字/{PLAN_DONE_ITEM_LIMIT} 项）——已完成项按「计划维护规则」压缩为链头概括条目（子任务·子任务·…✓·仅最近 2-3 项逐项保留·轨迹记 计划变化: 调整——已完成段压缩）")
+                        warnings.append(f"{cname}: decision.当前计划 {len(_plan)} 字/{_done} 个完成标记 > 告警线（{PLAN_CONDENSE_LIMIT} 字/{PLAN_DONE_ITEM_LIMIT} 项）——已完成项按「计划维护规则」压缩为链头概括条目（子任务·子任务·…✓·仅最近 2-3 项逐项保留·轨迹按路线是否变化记 `推进` 或 `调整`（路线未变、只换步=推进））")
         # 6i. 连续行动轨迹（角色时间线·脚本按 10 轮窗口自动裁剪·增长告警+结构校验）
         track = cdata.get("连续行动轨迹")
         if isinstance(track, list) and track:
@@ -6240,6 +6294,63 @@ def cmd_validate(world_dir: Path) -> int:
                         warnings.append(f"{_cfp2.name}: Action-前置字段未实体化: {'/'.join(_miss2)}——该角色已有实体决策（非骨架），有 ACTION 时将被硬拦（audit ⑫b）；按档案基线/当前态补写 位置/核心状态/妆扮/服饰/压力/防御（见 keys.md 骨架物化规则）")
     except Exception:
         pass
+
+    # 6. 世界进程 / 群像态势（内容警告·world_dynamics.md）
+    try:
+        _ws_v = yaml.safe_load(ws_fp.read_text(encoding="utf-8")) if ws_fp.exists() else {}
+    except Exception:
+        _ws_v = {}
+    _wps_v = _ws_v.get("世界进程") if isinstance(_ws_v, dict) else None
+    if isinstance(_wps_v, dict):
+        for _wp_id, _wp in _wps_v.items():
+            if not isinstance(_wp, dict):
+                warnings.append(f"world_state.世界进程.{_wp_id}: 应为映射（名称/类型/状态/进度/下次节点/重置策略）")
+                continue
+            _wmiss = [k for k in ("名称", "类型", "状态", "进度", "下次节点", "重置策略") if not str(_wp.get(k, "") or "").strip()]
+            if _wmiss:
+                warnings.append(f"world_state.世界进程.{_wp_id}: 缺字段 {'/'.join(_wmiss)}（键表见 keys.md）")
+            if str(_wp.get("类型", "") or "").strip() not in ("周期", "进程", "条件"):
+                warnings.append(f"world_state.世界进程.{_wp_id}.类型: 非法值 '{_wp.get('类型','')}'（枚举: 周期/进程/条件）")
+            if str(_wp.get("状态", "") or "").strip() not in ("运行中", "暂停", "已结束"):
+                warnings.append(f"world_state.世界进程.{_wp_id}.状态: 非法值 '{_wp.get('状态','')}'（枚举: 运行中/暂停/已结束）")
+            if str(_wp.get("重置策略", "") or "").strip() not in ("随循环", "不随循环"):
+                warnings.append(f"world_state.世界进程.{_wp_id}.重置策略: 非法值 '{_wp.get('重置策略','')}'（枚举: 随循环/不随循环）")
+            _td_v = _wp.get("待揭示")
+            if isinstance(_td_v, list) and len(_td_v) > 5:
+                warnings.append(f"world_state.世界进程.{_wp_id}.待揭示: {len(_td_v)} 条，超过上限 5")
+        _cds_v = _ws_v.get("外部倒计时") if isinstance(_ws_v, dict) else None
+        if isinstance(_cds_v, dict):
+            _cd_names = {str((v or {}).get("威胁", "") or "").strip() for v in _cds_v.values() if isinstance(v, dict)}
+            for _wp_id, _wp in _wps_v.items():
+                if isinstance(_wp, dict) and str(_wp.get("名称", "") or "").strip() in _cd_names:
+                    warnings.append(f"载体重复: 世界进程.{_wp_id} 与 外部倒计时 同名——同一事实只登记一处（keys.md 载体分工）")
+    for _sfp_v in sorted(world_dir.glob("scenes/*/scene_state.yaml")):
+        try:
+            _sd_v = yaml.safe_load(_sfp_v.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        _groups_v = _sd_v.get("群像态势") if isinstance(_sd_v, dict) else None
+        if _groups_v is None:
+            continue
+        if not isinstance(_groups_v, list):
+            warnings.append(f"{_sfp_v.parent.name}/scene_state.群像态势: 应为列表")
+            continue
+        if len(_groups_v) > 5:
+            warnings.append(f"{_sfp_v.parent.name}/scene_state.群像态势: {len(_groups_v)} 组，超过上限 5")
+        for _g_v in _groups_v:
+            if not isinstance(_g_v, dict):
+                warnings.append(f"{_sfp_v.parent.name}/scene_state.群像态势: 元素应为映射（群体/规模/状态）")
+                continue
+            _gmiss = [k for k in ("群体", "规模", "状态") if not str(_g_v.get(k, "") or "").strip()]
+            if _gmiss:
+                warnings.append(f"{_sfp_v.parent.name}/scene_state.群像态势: 缺字段 {'/'.join(_gmiss)}")
+            _sig_v = str(_g_v.get("显著个体", "") or "")
+            if _sig_v:
+                for _cfp_v in world_dir.glob("characters/CHAR_*.md"):
+                    _gnm_v = _cfp_v.stem[len("CHAR_"):]
+                    if _gnm_v and _gnm_v in _sig_v:
+                        warnings.append(f"{_sfp_v.parent.name}/scene_state.群像态势: 显著个体含档案角色 '{_gnm_v}'——应移入 出场角色摘要")
+                        break
 
     if errors:
         print(f"[VALIDATE] {len(errors)} 个问题（硬性·exit 1——坏文件必须先修复再继续）:")
@@ -7135,6 +7246,27 @@ def cmd_reset_cycle(world_dir: Path, world_name: str, asset: str = None):
             cd_spec["剩余时间"] = "1周期"
             ws.setdefault("外部倒计时", {})[cd_id] = cd_spec
             print(f"[OK] 周期倒计时 {cd_id} 重建: 到期时刻 {old_due} → {new_due}")
+    # 世界进程重置（loop_machinery §4）：随循环 → 回初始节点 + 清待揭示/上次结算；不随循环保留
+    _wps_reset = 0
+    _wps_ws = ws.get("世界进程") or {}
+    if asset is None and isinstance(_wps_ws, dict):
+        for _wp_id, _wp in _wps_ws.items():
+            if not isinstance(_wp, dict):
+                continue
+            if str(_wp.get("重置策略", "") or "").strip() != "随循环":
+                continue
+            _init = _wp.get("初始节点") or {}
+            if isinstance(_init, dict):
+                if str(_init.get("进度", "") or "").strip():
+                    _wp["进度"] = _init.get("进度")
+                if str(_init.get("下次节点", "") or "").strip():
+                    _wp["下次节点"] = _init.get("下次节点")
+            _wp["待揭示"] = []
+            _wp["上次结算"] = ""
+            _wps_reset += 1
+    if _wps_reset:
+        print(f"[OK] 世界进程重置: {_wps_reset} 个随循环进程回初始节点")
+
     with open(ws_fp, "w", encoding="utf-8", newline="") as f:
         yaml.safe_dump(ws, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
@@ -7227,25 +7359,36 @@ def _region_record_npcs(world_dir: Path, region_node: str | None) -> set:
     return npcs
 
 
-def _region_consistency(world_dir: Path) -> str | None:
-    """区域一致性检查（场景切换主判据·机械复核）：
-    POV 角色位置的 REGION 节点 vs 焦点场景 scene_card「区域」节点——不一致=空间已变但场景切换未执行。
-    判据来源：scene_management §移动场景协议 主判据（有 regions/ 目录树时机械接管）。
-    返回 FAIL 消息字符串；PASS 或无法判定（无目录树/路径解析不了→迷雾制世界走 LLM 三层规则判断）返回 None。"""
+def _time_day(s: str) -> str | None:
+    """从时间字段值取「日」标识（跨天判定唯一口径）——支持两种世界历法：
+    `第N日 …`（相对历）与 `YYYY年M月D日 …`（公历）。取不到 → None（调用方按「无法判定」处理）。"""
+    t = str(s or "")
+    m = re.search(r"第\s*(\d+)\s*日", t)
+    if m:
+        return f"第{int(m.group(1))}日"
+    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", t)
+    if m:
+        return f"{int(m.group(1))}-{int(m.group(2))}-{int(m.group(3))}"
+    return None
+
+
+def _pov_region_nodes(world_dir: Path):
+    """POV 位置节点与焦点场景区域节点的共享解析（区域一致性 / 转场落空判定同源·唯一解析口径）。
+
+    返回 (pos_node, scene_node, pov_name, err)：
+      - err 非空 = 位置数据非法（有目录树但值不命中节点）——调用方按自身语义硬错或放行；
+      - 任一为 None（无目录树 / 无 scene_card 区域行 / 无 POV 档案 / 位置为空）= 无法机械判定，
+        调用方各自退回「不判定」路径（迷雾制世界走 LLM 规则）。"""
     regions_dir = world_dir / "regions"
     if not regions_dir.is_dir():
-        return None
+        return None, None, None, None
     tree_paths = sorted(
         (p.parent.relative_to(regions_dir).as_posix() for p in regions_dir.rglob("REGION.md")),
         key=len, reverse=True,
     )
     if not tree_paths:
-        return None
-    # 焦点场景区域节点（scene_card「区域」行）
+        return None, None, None, None
     scene_node = _focus_region_node(world_dir)
-    if scene_node is None:
-        return None
-    # POV 角色定位：叙事约定 POV=… 优先，CHAR_Guest* 兜底
     try:
         ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
     except Exception:
@@ -7257,48 +7400,57 @@ def _region_consistency(world_dir: Path) -> str | None:
         return fp if fp.exists() else None
 
     pov_fp = None
-    mm = re.search(r"POV\s*=\s*([^；;\n]*)", str(ws.get("叙事约定", "") or ""))
-    if mm:
-        seg = mm.group(1)
-        cands = re.findall(r"[（(]([^（）()]+)[)）]", seg) + [t for t in re.split(r"[·,，、\s]+", seg) if t]
-        for c in cands:
-            pov_fp = _char_state(c.strip())
-            if pov_fp:
-                break
+    _pov_hint = _parse_pov_name(world_dir)
+    if _pov_hint:
+        pov_fp = _char_state(_pov_hint)
     if pov_fp is None:
         guests = sorted(states_dir.glob(f"{CHAR_STATE_PREFIX}Guest*{CHAR_STATE_SUFFIX}"))
         pov_fp = guests[0] if guests else None
     if pov_fp is None:
-        return None
+        return None, scene_node, None, None
+    pov_name = pov_fp.name[len(CHAR_STATE_PREFIX):-len(CHAR_STATE_SUFFIX)]
     try:
         cs = yaml.safe_load(pov_fp.read_text(encoding="utf-8")) or {}
     except Exception:
-        return None
+        return None, scene_node, pov_name, None
     pos = re.sub(r"[（(][^（）()]*[)）]", "", str(cs.get("位置", "") or "")).strip().replace("\\", "/").strip("/")
     if not pos:
-        return None
+        return None, scene_node, pov_name, None
     # 后缀匹配（对齐 validate 4e：位置从角色认知根开始·不含顶层园区前缀）
     hits = [p for p in tree_paths if p == pos or p.endswith("/" + pos)]
     pos_node = hits[0] if len(hits) == 1 else (max(hits, key=len) if hits else None)
     if pos_node is None:
+        return None, scene_node, pov_name, (
+            f"POV '{pov_name}' 位置值非法: '{pos}'（剥括号注后不命中 regions/ 目录树任何 REGION 节点）"
+            f"——位置值域=目录节点后缀路径（角色认知根开始·如 Sweetwater/Main Street·见 keys.md「位置」）"
+        )
+    return pos_node, scene_node, pov_name, None
+
+
+def _region_consistency(world_dir: Path) -> str | None:
+    """区域一致性检查（场景切换主判据·机械复核）：
+    POV 角色位置的 REGION 节点 vs 焦点场景 scene_card「区域」节点——不一致=空间已变但场景切换未执行。
+    判据来源：scene_management §移动场景协议 主判据（有 regions/ 目录树时机械接管）。
+    返回 FAIL 消息字符串；PASS 或无法判定（无目录树/路径解析不了→迷雾制世界走 LLM 三层规则判断）返回 None。"""
+    pos_node, scene_node, pov_name, err = _pov_region_nodes(world_dir)
+    if err:
         # fail-closed（2026-10-05）：有 regions/ 目录树时，POV 位置值解析失败=数据非法——
         # 非法值会致盲区域一致性检查（场景切换主判据），必须硬错而非放行（原实现此处 return None=静默通过）。
-        pov_name = pov_fp.name[len(CHAR_STATE_PREFIX):-len(CHAR_STATE_SUFFIX)]
         return (
-            f"区域一致性 FAIL——POV '{pov_name}' 位置值非法: '{pos}'（剥括号注后不命中 regions/ 目录树任何 REGION 节点）"
-            f"——位置值域=目录节点后缀路径（角色认知根开始·如 Sweetwater/Main Street·见 keys.md「位置」）；"
+            f"区域一致性 FAIL——{err}；"
             f"先修位置数据，POV 跨区域时先走场景切换（scene_management §移动场景协议）再继续落盘"
         )
+    if pos_node is None or scene_node is None:
+        return None
     # 途经节点豁免（REGION 类型=移动·如火车站月台/过境公路）：POV 途经不触发场景切换判据——
     # 途经不建场景（Waypoint 协议）；以该节点为目的地停驻时由场记建正式场景（scene_management §移动场景协议）
     try:
-        _region_md = (regions_dir / pos_node / "REGION.md").read_text(encoding="utf-8")
+        _region_md = (world_dir / "regions" / pos_node / "REGION.md").read_text(encoding="utf-8")
         if re.search(r"^-\s*类型:\s*移动", _region_md, re.MULTILINE):
             return None
     except OSError:
         pass
     if pos_node != scene_node:
-        pov_name = pov_fp.name[len(CHAR_STATE_PREFIX):-len(CHAR_STATE_SUFFIX)]
         return (
             f"区域一致性 FAIL——POV '{pov_name}' 所在区域节点 '{pos_node}' ≠ 焦点场景 {get_scene_dir(world_dir).name} "
             f"区域节点 '{scene_node}'（空间已变·场景切换未执行——按 scene_management §移动场景协议 主判据先执行场景切换流程再继续落盘）"
@@ -7306,13 +7458,19 @@ def _region_consistency(world_dir: Path) -> str | None:
     return None
 
 
-def cmd_ledger(world_dir: Path, extra: list[str] | None = None):
-    """批次原文账本查询（只读·取证面）——`ledger [轮次]`；缺轮次则列出并输出全部账本。
+def cmd_ledger(world_dir: Path, extra: list[str] | None = None, full: bool = False):
+    """批次原文账本查询（只读·三类读用面）——`ledger [轮次] [--full]`；缺轮次则列出并输出全部账本。
 
-    账本由 write_round_ledger 在段批次落盘成功后自动写入（scenes/{段所属场景}/.ledger_r{N}.{阶段}.{ts}.yaml），
-    内容=各段 阶段/META/op 索引（逐 op：字段 → 写入内容）+ ④段 MUSE/ACTION/SCHEDULE 分项。
+    账本由 write_round_ledger 在段批次落盘成功后自动写入（scenes/{段所属场景}/.ledger_r{N}.{阶段}.{ts}.txt），
+    内容=HTML 注释注记头（轮次/场景/阶段/拦截/结构/指针/回填）＋本段提交原文逐字。
+    默认读面跳过 ###FILE/###KEY 写入段（状态写入噪音），保留 META/CD/STORYLINE/BEAT/WORLD/MUSE/ACTION/SCHEDULE；
+    `--full` 打全文。旧 .yaml/.md 账本原样输出（兼容）。
     跨场景轮 ④段跑在焦点切换之前、账本落旧场景 → 本命令焦点场景优先、未命中回退扫全部场景。
     本命令是唯一读入口（账本不进 discover_files/read/加载面）。"""
+    args = [str(x) for x in (extra or [])]
+    full = bool(full) or ("--full" in args)
+    if "--full" in args:
+        args.remove("--full")
     scenes_root = world_dir / "scenes"
     scene_dir = get_scene_dir(world_dir)
     search_dirs: list[Path] = []
@@ -7329,13 +7487,14 @@ def cmd_ledger(world_dir: Path, extra: list[str] | None = None):
     def _all_ledgers() -> list:
         out = []
         for _sd in search_dirs:
-            out.extend(_sd.glob(".ledger_r*.yaml"))
+            out.extend(p for p in _sd.glob(".ledger_r*")
+                       if p.suffix.lower() in (".yaml", ".yml", ".md", ".txt"))
         return sorted(out)
 
-    want = str(extra[0]).strip() if extra else ""
+    want = args[0].strip() if args else ""
     if want:
         want = want[1:] if want[:1] in ("r", "R") else want
-        pat = re.compile(rf"\.ledger_r{re.escape(want)}\..*\.yaml")
+        pat = re.compile(rf"\.ledger_r{re.escape(want)}\..*\.(?:ya?ml|md|txt)")
         targets = [p for p in _all_ledgers() if pat.fullmatch(p.name)]
         if not targets:
             have = sorted({re.match(r"\.ledger_r(.+?)\.", p.name).group(1)
@@ -7352,9 +7511,51 @@ def cmd_ledger(world_dir: Path, extra: list[str] | None = None):
     for fp in targets:
         print(f"\n===== {fp.parent.name}/{fp.name} =====")
         try:
-            print(fp.read_text(encoding="utf-8").rstrip("\n"))
+            text = fp.read_text(encoding="utf-8").rstrip("\n")
         except Exception as e:
             print(f"[WARN] 读取失败: {e}", file=sys.stderr)
+            continue
+        if fp.suffix.lower() in (".md", ".txt"):
+            head, body = split_ledger_file(text)
+            if head:
+                print(head)
+            print(body if full else filter_ledger_body(body))
+        else:
+            print(text)
+    # 作家取用面：焦内活跃角色外在特征（外貌基准·取自档案逐字）——随账本强制在场（§2.5 杠杆②·免自觉）
+    try:
+        dr = _load_direction(world_dir)
+        sched = str(dr.get("调度单", "") or "")
+        m = re.search(r"焦内活跃=([^·\n]+)", sched)
+        names = [n.strip() for n in m.group(1).replace("，", ",").split(",") if n.strip()] if m else []
+        chars_root = world_dir / "characters"
+        _found = []
+        for nm in names:
+            key = _norm_char_key(nm)
+            for p in sorted(chars_root.glob("CHAR_*.md")):
+                if _norm_char_key(p.stem[len("CHAR_"):]) == key:
+                    _found.append((nm, p))
+                    break
+        if _found:
+            print("\n----- 焦内角色外在特征（作家外貌基准·取自档案逐字） -----")
+            for nm, p in _found:
+                txt = p.read_text(encoding="utf-8")
+                mm = re.search(r"^##\s*外在特征\s*$(.*?)(?=^##\s|\Z)", txt, re.S | re.M)
+                body = mm.group(1).strip() if mm else "（档案无「外在特征」节）"
+                print(f"\n【{nm}】\n{body}")
+                # 作家专用库：描写优先顺序/固定视觉锚点/感官锚点（档案既有·角色认知面剔除不变）
+                mm2 = re.search(r"^###\s*描写优先顺序\s*$(.*?)(?=^###\s*固定视觉锚点|\Z)", txt, re.S | re.M)
+                mm3 = re.search(r"^###\s*固定视觉锚点\s*$(.*?)(?=^###\s*感官锚点|\Z)", txt, re.S | re.M)
+                mm4 = re.search(r"^###\s*感官锚点\s*$(.*?)(?=^###\s|\Z)", txt, re.S | re.M)
+                craft = "".join(f"\n{m.group(1).strip()}\n" for m in (mm2, mm3, mm4) if m)
+                if craft:
+                    print(f"\n【{nm}·描写底本（作家专用）】\n{craft.strip()}")
+        print("\n----- 作家动笔前自查（机械注入·免记忆） -----")
+        print("本轮正文目标：≥800 tokens；情欲/冲突/顿悟轮 ≥900。目标非拦截线——通过闸门即交付，未达目标不自动返工，拦截以闸门为准。")
+        print("义务：以出场角色档案与场景事实为源，把人物写得鲜活、真实——尤其是有吸引力的异性角色：外貌、形象、着装要具体细致；表情、情绪、语言、姿势、动作要表现丰富；感官体验要细腻极致；环境氛围烘托要到位——给人完全沉浸式的体验，身临其境感。")
+        print("W5 口径（复读拦截基线=上一轮叙事·同轮重写不计）：新变量优先·旧变量不重描·母题换情境不换载体·余光限一句且换感官通道。")
+    except Exception as e:
+        print(f"[WARN] 外在特征注入失败: {e}", file=sys.stderr)
 
 
 def cmd_cast_baseline(world_dir: Path):
@@ -7421,6 +7622,46 @@ def cmd_round_check(world_dir: Path):
             fails.append(f"world_state.{label} 缺失——⑤场记收尾未写")
     if not str((ws.get("时间", {}) or {}).get("具体时间", "") or "").strip():
         fails.append("world_state.时间.具体时间 缺失——⑤场记收尾未写")
+    # ②b 世界进程到期未结算（硬性·仅时间型 周期/进程）
+    _wps_rc = ws.get("世界进程") if isinstance(ws, dict) else None
+    if isinstance(_wps_rc, dict):
+        _td_rc, _tm_rc = _parse_world_time(str((ws.get("时间") or {}).get("具体时间", "")))
+        _cur_rc = _td_rc * 1440 + _tm_rc if _td_rc is not None and _tm_rc is not None else None
+        if _cur_rc is not None:
+            for _wp_id, _wp in _wps_rc.items():
+                if not isinstance(_wp, dict):
+                    continue
+                if str(_wp.get("状态", "") or "").strip() != "运行中":
+                    continue
+                if str(_wp.get("类型", "") or "").strip() not in ("周期", "进程"):
+                    continue
+                _nd, _nm = _parse_world_time(str(_wp.get("下次节点", "")))
+                _ld, _lm = _parse_world_time(str(_wp.get("上次结算", "")))
+                _next_rc = _nd * 1440 + _nm if _nd is not None and _nm is not None else None
+                _last_rc = _ld * 1440 + _lm if _ld is not None and _lm is not None else None
+                if _next_rc is not None and _next_rc <= _cur_rc and (_last_rc is None or _last_rc < _next_rc):
+                    fails.append(f"世界进程 {_wp_id} 到期未结算（下次节点={_wp.get('下次节点')}·上次结算={_wp.get('上次结算') or '空'}）——W0/W1 未结算（world_dynamics.md §2）")
+    # ②c 时间一致性（W1·时间 的 时间: 与 world_state 一致）
+    try:
+        _cur_round_rc = str(ws.get("轮次", "") or "").strip()
+        _rws_time = None
+        _scene_dir_rc = get_scene_dir(world_dir)
+        if _scene_dir_rc is not None:
+            for _lfp in sorted(_scene_dir_rc.parent.glob(f"*/.ledger_r{_cur_round_rc}.角色.*")):
+                if _lfp.suffix.lower() not in (".md", ".txt", ".yaml"):
+                    continue
+                for _blk in ledger_world_blocks(_lfp):
+                    if str(_blk).startswith("W1·时间"):
+                        _mm = re.search(r"^时间:\s*(.+)$", str(_blk), re.M)
+                        if _mm:
+                            _rws_time = _mm.group(1).strip()
+                            break
+                if _rws_time:
+                    break
+        if _rws_time and str((ws.get("时间") or {}).get("具体时间", "")).strip() != _rws_time:
+            fails.append(f"时间不一致：world_state.时间.具体时间='{(ws.get('时间') or {}).get('具体时间','')}' ≠ W1·时间='{_rws_time}'——⑤ 未按 RWS 时间提交/二次推进")
+    except Exception:
+        pass
     # ③ 焦点场景时间线
     scene_dir = get_scene_dir(world_dir)
     if scene_dir is None:
@@ -7482,10 +7723,12 @@ def cmd_round_check(world_dir: Path):
     rc_fail = _region_consistency(world_dir)
     if rc_fail:
         fails.append(rc_fail)
-    # ⑤b 转场执行核验（③导演已写转场决策 → ⑤场记必须落地·round-check 封口）：
-    #     direction.转场.目标场景 非空 但 world_state.焦点场景 未更新到该目标 = 转场决策已写而未执行。
-    #     审计 R2/K1/K2 现象：可能被⑥作家手动建场景目录绕过。焦点场景=scene_management 唯一权威源，
-    #     执行转场必须更新它（init_scene + 更新 world_state.焦点场景）。
+    # ⑤b 转场执行核验（③导演已声明去向 → ⑤场记按位置执行·round-check 封口）：
+    #     分型判据（scene_management 流程第1步③）：
+    #       时间型 = 具体时间日期 ≠ 基准时间日期（跨天）→ 与位置无关·必须已切；未切 = FAIL。
+    #       位移型 = 非跨天 → 以 POV 位置是否已离开当前场景区域节点为执行条件：
+    #                 已离开而焦点未切 = ⑤ 转场未执行（FAIL）；未离开 = 转场落空（不拦·③ 下轮回判）。
+    #     转移落空是合法状态：W1 判位移受阻（门锁/被拦/被打断）时 ④ 正确地把位置留在原处。
     _trans = _map_field(dr.get("转场"))
     _target = (_trans.get("目标场景") or None)
     _tgt_str = str(_target).strip() if _target else ""
@@ -7493,18 +7736,46 @@ def cmd_round_check(world_dir: Path):
     if _tgt_str and _tgt_str != "无":
         _tgt_id = re.search(r"S\d{2,}", _tgt_str)
         _cur_focus = str(ws.get("焦点场景", "") or "").strip()
+        _executed = False
         if _tgt_id:
             _expect = _tgt_id.group(0)
-            if not _cur_focus.upper().startswith(_expect.upper()):
-                fails.append(
-                    f"转场决策 目标={_tgt_str} 已写（direction.转场.目标场景）但世界焦点场景仍为 '{_cur_focus}'——⑤场记转场未执行"
-                    f"（须 init_scene 建新场景 + 更新 world_state.焦点场景；禁止由⑥作家手动建目录绕过）"
-                )
+            _executed = _cur_focus.upper().startswith(_expect.upper())
         else:
-            if _cur_focus.upper() not in _tgt_str.upper():
+            _executed = bool(_cur_focus) and _cur_focus.upper() in _tgt_str.upper()
+        if _executed:
+            # 已切到目标：init_scene 正常路径会自动清；残留仅提示（init_scene 旁路时会出现）
+            print(f"[ROUND] 提示: direction.转场 残留（目标={_tgt_str} 已是当前焦点 {_cur_focus}）——③下轮表态清除", file=sys.stderr)
+        else:
+            _tt = ws.get("时间") if isinstance(ws, dict) else None
+            _d_base = _time_day(str((_tt or {}).get("基准时间", "") or ""))
+            _d_spec = _time_day(str((_tt or {}).get("具体时间", "") or ""))
+            _time_cut = bool(_d_base) and bool(_d_spec) and _d_base != _d_spec
+            if _time_cut:
                 fails.append(
-                    f"转场决策 目标={_tgt_str}（direction.转场.目标场景）与当前焦点场景 '{_cur_focus}' 不一致——⑤场记转场未执行"
+                    f"转场决策 目标={_tgt_str} 已写（direction.转场.目标场景）·时间已跨天（基准 {_d_base} ≠ 具体 {_d_spec}）"
+                    f"但世界焦点场景仍为 '{_cur_focus}'——⑤场记转场未执行"
+                    f"（跨天必切·与位置无关；须 init_scene 建新场景 + 更新 world_state.焦点场景）"
                 )
+            else:
+                # 位移型：看 POV 位置是否已离开当前场景区域节点
+                _pos_node, _scene_node, _pov_nm, _perr = _pov_region_nodes(world_dir)
+                if _pos_node is None or _scene_node is None:
+                    # 无法机械判定（迷雾制/无区域行/位置为空）——保持原硬拦，交 LLM 规则判断
+                    fails.append(
+                        f"转场决策 目标={_tgt_str} 已写（direction.转场.目标场景）但世界焦点场景仍为 '{_cur_focus}'——⑤场记转场未执行"
+                        f"（须 init_scene 建新场景 + 更新 world_state.焦点场景；禁止由⑥作家手动建目录绕过）"
+                    )
+                elif _pos_node != _scene_node:
+                    fails.append(
+                        f"转场决策 目标={_tgt_str} 已写·POV '{_pov_nm}' 已离开场景区域节点（现于 '{_pos_node}'）"
+                        f"但世界焦点场景仍为 '{_cur_focus}'（区域节点 '{_scene_node}'）——⑤场记转场未执行"
+                        f"（须 init_scene 建新场景 + 更新 world_state.焦点场景；禁止由⑥作家手动建目录绕过）"
+                    )
+                else:
+                    # 转场落空：W1 判位移受阻，位置留在原处 —— 合法状态，不拦
+                    print(
+                        f"[ROUND] 提示: 转场落空（目标={_tgt_str}·POV '{_pov_nm}' 仍在 '{_pos_node}'）"
+                        f"——W1 判位移未成立，本轮不切场景；③下轮回判（重申或撤回）", file=sys.stderr)
     if fails:
         print(f"[ROUND] 轮完整性检查 FAIL（{len(fails)} 项）:", file=sys.stderr)
         for f in fails:
@@ -7645,9 +7916,9 @@ def cmd_precheck(world_dir: Path):
             findings.append(("●", f"当前拍=顶点（{cur_sl}）·顶点约束齐备", req, "gate director 出线核验"))
         else:
             findings.append(("▲", f"当前拍=顶点（{cur_sl}）·但 顶点约束 缺失或非映射（拍序未填）", req, "gate director 出线核验（缺约束即拦）"))
-    # ── 转场决策挂钩（③导演已写转场决策 → ⑤场记本批必须执行场景切换）──
-    #    R5/scene_management §场景切换流程：「转场决策→⑤执行」；若 direction.转场.目标场景 已非空而未执行，
-    #    则可能被⑥作家手动建目录绕过（审计 R2/K1/K2 现象）。precheck 只读提示·不拦截——转场执行由⑤场记该批落地。
+    # ── 转场决策挂钩（③导演已声明去向 → ⑤场记按位置执行）──
+    #    R5/scene_management §场景切换流程：「转场声明→按分型执行」；分型判据=流程第1步③。
+    #    precheck 只读提示·不拦截——转场执行由⑤场记该批落地。
     _trans = _map_field(dr.get("转场"))
     _target = _trans.get("目标场景") or None
     _tgt_str = str(_target).strip() if _target else ""
@@ -7662,10 +7933,17 @@ def cmd_precheck(world_dir: Path):
                              "建议③导演回判批清除（整键写 {}）",
                              "参考提示·非义务"))
         else:
-            structural = True
-            findings.append(("●", f"③导演已写转场决策：目标={_tgt_str}（direction.转场.目标场景）",
-                             "⑤场记本批先走场景切换流程（冻结+时间线压缩+init_scene+world_state.焦点场景 更新）——禁止在⑥作家手动建场景目录绕过",
-                             "round-check / gate keeper 落点拦"))
+            _pos_node, _scene_node, _pov_nm, _perr = _pov_region_nodes(world_dir)
+            if _pos_node is not None and _scene_node is not None and _pos_node == _scene_node:
+                findings.append(("▲", f"转场落空待回判：目标={_tgt_str}·POV '{_pov_nm}' 仍在当前场景区域节点 '{_pos_node}'",
+                                 "③导演本轮回判：重申（保持目标·理由写明障碍）或撤回（整键写 {}）；⑤场记本轮不切场景",
+                                 "round-check 不拦·③ 表态为硬性义务"))
+            else:
+                structural = True
+                findings.append(("●", f"③导演已写转场声明：目标={_tgt_str}（direction.转场.目标场景）",
+                                 "⑤场记本批先走场景切换流程（冻结+时间线压缩+init_scene+world_state.焦点场景 更新）——"
+                                 "位移型转场需 POV 位置已离开当前场景区域节点；禁止在⑥作家手动建场景目录绕过",
+                                 "round-check / gate keeper 落点拦"))
     # ── ④角色义务（循环世界·本轮状态已可导出·无推断）──
     _char_states = _load_char_states(world_dir)
     _loop_names = [n for n, d in _char_states if str(d.get("自主性", "") or "").strip() in AUTO_ORDER]
@@ -7675,7 +7953,7 @@ def cmd_precheck(world_dir: Path):
         _relevant = [n for n in _loop_names if n in _sched_roles]
         if _relevant:
             findings.append(("●", f"循环世界（本轮相关调度）：{'/'.join(_relevant)}",
-                             "④角色本批：③调度单点名角色必须进『角色覆盖』声明（『无变化』通道已废止；焦外/背景角色按 O3 结论附注 `有发展`／`轻量:原因`——标 `有发展` 者同批须含 decision 写入）；在轨循环角色走轻量推演——计划层不重新合成（当前计划＝CHAR_.md 默认循环时间线物化的基线·维护归 actor_decision.md D3 长期计划巡检）",
+                             "④角色本批：③调度单点名角色必须进『角色覆盖』声明（『无变化』通道已废止；焦外/背景角色按 O3 结论附注 `有发展`／`轻量:原因`——标 `有发展` 者同批须含 decision 写入）；在轨循环角色走轻量推演——路线不重新合成（当前计划＝CHAR_.md 默认循环时间线物化的基线；换到下一步时更新进度标记·路线/核心诉求变更与标记不一致兜底归 actor_decision.md D3 长期计划巡检）",
                              "gate actor 拦（角色覆盖对账）/ 计划联动告警"))
         else:
             findings.append(("○", f"循环世界（在轨{_loop_names.__len__()}名·本轮无循环角色调度）",
@@ -7935,6 +8213,367 @@ def cmd_precheck(world_dir: Path):
     return 0
 
 
+def _dispatch_extract_skeleton_tail() -> str:
+    """运行时提取 references/subagent_prompt.md §一 代码块的固定段（【怎么想、怎么写】起到块尾）
+    ——单一权威位：骨架文本不复制进脚本，派发文件内嵌的是当时提取的原文（无漂移）。
+    提取失败 → 降级为指针文本（子 agent 自读 subagent_prompt.md §一 同名槽）。"""
+    src = Path(__file__).resolve().parent.parent / "references" / "subagent_prompt.md"
+    fallback = "【怎么想、怎么写】【产出格式】：读 references/subagent_prompt.md §一（同名槽）。"
+    try:
+        text = src.read_text(encoding="utf-8")
+    except Exception:
+        return fallback
+    m = re.search(r"【怎么想、怎么写】(.+?)(?:\n```|\Z)", text, re.S)
+    if not m:
+        return fallback
+    return "【怎么想、怎么写】" + m.group(1).rstrip() + "\n"
+
+
+def _dispatch_sanitize_state(text: str) -> str:
+    """机械净化 CHAR_state 拷贝（subagent_prompt.md §一组装转换矩阵·元信息禁区的机械项）：
+    剥顶层引擎键（自主性/偏离登记）＋剥列表条目的 `轮次:` 行（保留条目短横作条目标记）。"""
+    out: list[str] = []
+    skipping = False
+    for ln in text.split("\n"):
+        if skipping:
+            if ln and not ln[0].isspace():
+                skipping = False  # 顶层新键 → 恢复处理
+            else:
+                continue
+        m = re.match(r"^(自主性|偏离登记):", ln)
+        if m:
+            rest = ln[m.end():].strip()
+            skipping = rest == ""  # 有内联值（如 `[]`）只剥该行；块值连带子行剥到下一顶层键
+            continue
+        ln = re.sub(r"^(\s*)-\s*轮次:.*$", r"\1-", ln)
+        out.append(ln)
+    return "\n".join(out)
+
+
+def _dispatch_sanitize_timeline(text: str, keep_kws: list[str] | None = None) -> str:
+    """场景时间线拷贝净化：剥条目轮次行（保留短横）；keep_kws 非空时按关键词过滤条目。"""
+    lines = [re.sub(r"^(\s*)-\s*轮次:.*$", r"\1-", ln) for ln in text.split("\n")]
+    if not keep_kws:
+        return "\n".join(lines)
+    entries: list[list[str]] = []
+    cur: list[str] | None = None
+    for ln in lines:
+        if re.match(r"^-($|\s)", ln):
+            if cur is not None:
+                entries.append(cur)
+            cur = [ln]
+        elif cur is not None:
+            cur.append(ln)
+        else:
+            entries.append([ln])  # 节头前的散行原样保留
+    if cur is not None:
+        entries.append(cur)
+    kept = [e for e in entries
+            if not (e[0].startswith("- ") or e[0] == "-")
+            or any(kw in "\n".join(e) for kw in keep_kws)]
+    return "\n".join("\n".join(e) for e in kept)
+
+
+def _find_char_files(world_dir: Path, role: str):
+    """按角色名归一匹配 characters/CHAR_{名}.md 与 states/CHAR_{名}_state.yaml。"""
+    key = _norm_char_key(role)
+    char_md = char_st = None
+    for p in sorted((world_dir / "characters").glob("CHAR_*.md")):
+        nm = p.stem[len("CHAR_"):]
+        if _norm_char_key(nm) == key:
+            char_md = p
+            break
+    for p in sorted((world_dir / "states").glob("CHAR_*_state.yaml")):
+        nm = p.stem[len("CHAR_"):-len("_state")]
+        if _norm_char_key(nm) == key:
+            char_st = p
+            break
+    return char_md, char_st
+
+
+def cmd_context_dispatch(world_dir: Path, role: str, apply_mode: bool):
+    """B-2 下行文件通道：建档派发素材包（确定性素材逐字拷贝·字节忠实）。
+    --dispatch: 生成 tmp/dispatch_{角色}.md.draft（档案/状态/现场场景/时间线/现在的时间/骨架固定段）；
+                机械净化随拷贝执行（剥 自主性/偏离登记 键＋剥条目轮次行）；
+                判断件（必填四件/条件件/重建件·见 subagent_prompt.md !指令语法）留待主 agent 以 !指令 填写。
+    --apply:    读草稿执行 !指令——!剔除: <标题关键词> 〔类别〕（整节删除·类别限四类）／
+                !附注: <判断件文本>（聚合为包首
+                【我此刻看得见、听得到的】）／!改: <原文> → <新文>（行级替换·仅人称/元层标签）／
+                !删: <类别> <原文>（行级删除·限四类）／!剔除: <标题> 〔类别〕（整节删除·限全属四类）／
+                !时间线保留: <kw;kw>（时间线条目按关键词过滤）
+                → 成品 dispatch_{角色}.md（去 .draft·剥标题/用法/!指令区行·!行清空）。
+                核验：档案「」台词全覆盖——成品文本或已删内容里找不到的台词 → exit 1。"""
+    tmp = world_dir / "tmp"
+    tmp.mkdir(exist_ok=True)
+    safe = re.sub(r"[^\w\u4e00-\u9fff（）]+", "_", role.strip()) or "char"
+    draft = tmp / f"dispatch_{safe}.md.draft"
+    final = tmp / f"dispatch_{safe}.md"
+    if apply_mode:
+        if not draft.is_file():
+            print(f"[ERR] 草稿不存在: {draft}——先跑 context --dispatch {role}")
+            sys.exit(1)
+        lines = draft.read_text(encoding="utf-8").split("\n")
+        _char_md, _char_st = _find_char_files(world_dir, role)
+        md_text = _char_md.read_text(encoding="utf-8") if _char_md is not None else ""
+        CUT_CATS = {"元层", "未来结局", "写作手法", "未知真相"}
+        cuts: list[tuple[str, str]] = []
+        edits: list[tuple[str, str]] = []
+        deletions: list[tuple[str, str]] = []
+        notes: list[str] = []
+        tl_kws: list[str] = []
+        errs: list[str] = []
+        for ln in lines:
+            m = re.match(r"^!剔除:\s*(.+?)\s*$", ln)
+            if m:
+                cm = re.match(r"^(.*?)\s*〔(.+?)〕\s*$", m.group(1).strip())
+                if not cm:
+                    errs.append(f"!剔除 缺类别（须为 元层/未来结局/写作手法/未知真相）: {m.group(1).strip()}")
+                elif cm.group(2).strip() not in CUT_CATS:
+                    errs.append(f"!剔除 类别非法（{cm.group(2).strip()}）: {cm.group(1).strip()}")
+                else:
+                    cuts.append((cm.group(1).strip(), cm.group(2).strip()))
+                continue
+            m = re.match(r"^!改写:\s*(.+?)\s*$", ln)
+            if m:
+                errs.append(f"!改写 已废止：改称「!改: 原文 → 新文」逐行改，或「!删: 类别 原文」逐行删（禁止整节重写）: {m.group(1).strip()}")
+                continue
+            m = re.match(r"^!改:\s*(.+?)\s*(?:→|->)\s*(.*)$", ln)
+            if m:
+                _old, _new = m.group(1).strip(), m.group(2).strip()
+                if not _old:
+                    errs.append(f"!改 原文为空: {ln}")
+                elif not _new:
+                    errs.append(f"!改 新文为空（删除请用 !删）: {_old}")
+                else:
+                    edits.append((_old, _new))
+                continue
+            m = re.match(r"^!删:\s*(\S+)\s+(.+)$", ln)
+            if m:
+                if m.group(1) not in CUT_CATS:
+                    errs.append(f"!删 类别非法（{m.group(1)}）: {m.group(2)}")
+                else:
+                    deletions.append((m.group(1), m.group(2).strip()))
+                continue
+            m = re.match(r"^!附注:\s*(.*)$", ln)
+            if m:
+                notes.append(m.group(1).strip())
+                continue
+            m = re.match(r"^!时间线保留:\s*(.+?)\s*$", ln)
+            if m:
+                tl_kws = [k.strip() for k in re.split(r"[;；]", m.group(1)) if k.strip()]
+        out: list[str] = []
+        skip_depth = None
+        cut_text: list[str] = []
+        cut_buf: list[str] = []
+        PROTECTED = ("情景与叙事", "默认循环时间线", "语气特征", "标志性台词", "声音锚点", "描写重点")
+
+        def _check_cut_buf(buf: list[str]) -> None:
+            _joined = "\n".join(buf)
+            for _kw in PROTECTED:
+                if _kw in _joined:
+                    errs.append(f"!剔除 越界：被删节内含「{_kw}」——该内容不许整节删除，改用 !改/!删 逐行处理")
+                    return
+
+        in_tl = False
+        tl_buf: list[str] = []
+        for ln in lines:
+            if ln.startswith("!"):
+                continue
+            if ln.startswith("### dispatch_") or ln.startswith("### 用法:") or ln.startswith("--- !指令区"):
+                continue  # 主 agent 操作面·不进角色读的成品
+            if ln.startswith("--- 这里发生过什么"):
+                in_tl = True
+                out.append(ln)
+                continue
+            if ln.startswith("--- 怎么想、怎么写"):
+                if in_tl and tl_kws:
+                    out.extend(_dispatch_sanitize_timeline("\n".join(tl_buf), tl_kws).split("\n"))
+                elif in_tl:
+                    out.extend(tl_buf)
+                in_tl = False
+                out.append(ln)
+                continue
+            if ln.startswith("--- "):
+                if skip_depth is not None:
+                    _check_cut_buf(cut_buf)
+                skip_depth = None
+                cut_buf = []
+                out.append(ln)
+                continue
+            if in_tl:
+                tl_buf.append(ln)
+                continue
+            hm = re.match(r"^(#{1,4})\s", ln)
+            if skip_depth is not None:
+                if hm and len(hm.group(1)) <= skip_depth:
+                    _check_cut_buf(cut_buf)
+                    skip_depth = None
+                    cut_buf = []
+                else:
+                    cut_text.append(ln)
+                    cut_buf.append(ln)
+                    continue
+            if hm:
+                _cut = False
+                for kw, _cat in cuts:
+                    if kw in ln:
+                        skip_depth = len(hm.group(1))
+                        cut_buf = [ln]
+                        _cut = True
+                        break
+                if _cut:
+                    continue
+            out.append(ln)
+        if skip_depth is not None:
+            _check_cut_buf(cut_buf)
+        if notes:
+            block = ["【我此刻看得见、听得到的】"] + [f"- {n}" for n in notes] + [""]
+            out = block + out
+        text_out = "\n".join(out)
+        # 行级改/删：只作用于「我的档案」节；其余节逐字保留
+        _ARCH_S = "--- 我的档案：人格与记忆（档案全文） 开始 ---"
+        _ARCH_E = "--- 我的档案：人格与记忆（档案全文） 结束 ---"
+        deletions_text = ""
+        if edits or deletions:
+            if text_out.count(_ARCH_S) == 1 and text_out.count(_ARCH_E) == 1:
+                _i = text_out.find(_ARCH_S) + len(_ARCH_S)
+                _j = text_out.find(_ARCH_E)
+                _head, _arch, _tail = text_out[:_i], text_out[_i:_j], text_out[_j:]
+                for _old, _new in edits:
+                    if _old not in _arch:
+                        errs.append(f"!改 原文未命中: {_old[:60]}")
+                    else:
+                        _arch = _arch.replace(_old, _new)
+                _removed: list[str] = []
+                for _cat, _txt in deletions:
+                    if _txt not in _arch:
+                        errs.append(f"!删 原文未命中（{_cat}）: {_txt[:60]}")
+                        continue
+                    _removed.append(_txt)
+                    _buf2: list[str] = []
+                    for _l in _arch.split("\n"):
+                        if _txt in _l:
+                            _l2 = _l.replace(_txt, "")
+                            if _l2.strip():
+                                _buf2.append(_l2)
+                        else:
+                            _buf2.append(_l)
+                    _arch = "\n".join(_buf2)
+                deletions_text = "\n".join(_removed)
+                text_out = _head + _arch + _tail
+            else:
+                errs.append("档案节标记缺失或重复——无法执行 !改/!删")
+
+        def _md_section(md: str, kw: str) -> str:
+            _lines = md.split("\n")
+            _buf: list[str] = []
+            _dep = None
+            for _ln in _lines:
+                _hm = re.match(r"^(#{1,6})\s", _ln)
+                if _dep is None and _hm and kw in _ln:
+                    _dep = len(_hm.group(1))
+                    _buf.append(_ln)
+                    continue
+                if _dep is not None:
+                    if _hm and len(_hm.group(1)) <= _dep:
+                        break
+                    _buf.append(_ln)
+            return "\n".join(_buf)
+
+        # 台词全覆盖核验：档案「」台词必须出现在成品，或出现在 !剔除 节正文 / !删 记录里
+        if md_text:
+            _quotes = re.findall(r"「[^」\n]{1,120}」", md_text)
+            _cut_all = "\n".join(cut_text) + "\n" + deletions_text
+            _missing_q = [q for q in _quotes if q not in text_out and q not in _cut_all]
+            if _missing_q:
+                _show = "、".join(_missing_q[:8]) + ("…" if len(_missing_q) > 8 else "")
+                errs.append(f"档案台词未覆盖（既不在成品、也不在已删记录里；改写须保留原句或用 `!删: <类别> <原文>` 留痕）: {_show}")
+            # 日程时段核验：默认循环时间线的每个时段必须保留
+            _sched = _md_section(md_text, "默认循环时间线")
+            if _sched:
+                _slots = re.findall(r"\d{2}:\d{2}(?:-\d{2}:\d{2})?", _sched)
+                _miss_slot = [s for s in _slots if s not in text_out and s not in _cut_all]
+                if _miss_slot:
+                    errs.append(f"日程时段未覆盖（默认循环时间线整节删除或改写漏行）: {', '.join(_miss_slot[:8])}")
+        if errs:
+            for _e in errs:
+                print(f"[ERR] {_e}")
+            print("[ERR] 组装未完成·未生成成品（草稿已保留）")
+            sys.exit(1)
+        required = ["--- 我的状态：此刻的我", "--- 我所在的现场", "--- 怎么想、怎么写／产出格式"]
+        missing = [r for r in required if r not in text_out]
+        _tail_hdr = "--- 怎么想、怎么写／产出格式"
+        _tail_body = text_out[text_out.find(_tail_hdr) + len(_tail_hdr):] if _tail_hdr in text_out else ""
+        if not _tail_body.strip() or "【怎么想、怎么写】" not in _tail_body:
+            missing.append("包尾两节正文")
+        if missing:
+            print(f"[ERR] 派发素材必备节缺失: {'、'.join(missing)}——组装未完成·未生成成品（查 !剔除 是否吞掉后续节；草稿已保留）")
+            sys.exit(1)
+        final.write_text(text_out, encoding="utf-8", newline="")
+        draft.unlink()
+        print(f"[OK] 派发素材成品: {final}（行级改 {len(edits)} 条·行级删 {len(deletions)} 条·整节删除 {len(cuts)} 节·附注 {len(notes)} 条·时间线过滤 {'%d 关键词' % len(tl_kws) if tl_kws else '未用'}·!指令已清）")
+        print("[NEXT] Agent prompt 引用本文件路径（形状＝subagent_prompt.md §一 代码块）；派发自查照 §三")
+        return
+    # --dispatch 生成草稿
+    char_md, char_st = _find_char_files(world_dir, role)
+    if char_md is None or char_st is None:
+        print(f"[ERR] 角色档案未命中: {role}（characters/ 或 states/ 无归一匹配的 CHAR_ 文件）")
+        sys.exit(1)
+    scene_dir = get_scene_dir(world_dir)
+    ss: dict = {}
+    if scene_dir is not None and (scene_dir / "scene_state.yaml").exists():
+        try:
+            ss = yaml.safe_load((scene_dir / "scene_state.yaml").read_text(encoding="utf-8")) or {}
+        except Exception:
+            ss = {}
+    try:
+        ws = yaml.safe_load((world_dir / "states" / "world_state.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:
+        ws = {}
+    now_t = str((ws.get("时间") or {}).get("具体时间", "") or "(未设)")
+    md_text = char_md.read_text(encoding="utf-8")
+    st_text = _dispatch_sanitize_state(char_st.read_text(encoding="utf-8"))
+
+    def _dump(v):
+        return yaml.dump(v, allow_unicode=True, default_flow_style=False, sort_keys=False, width=100).strip() or "（空）"
+
+    sec5_labels = [
+        ("核心状态", "现在是什么局面"),
+        ("物理锚点", "这处地方什么样"),
+        ("道具", "现场有什么东西"),
+        ("关键场景信息", "要紧的现场细节"),
+        ("出场角色摘要", "在场的每一个人"),
+    ]
+    sec5 = [f"{label}（{k}）:\n{_dispatch_sanitize_state(_dump(ss.get(k, '')))}" for k, label in sec5_labels]
+    tl_text = _dump(ss.get("场景时间线") or [])
+    skeleton_tail = _dispatch_extract_skeleton_tail().replace("{skill_dir}", str(Path(__file__).resolve().parent.parent))
+    hdr = (
+        f"### dispatch_{role} — 我的记忆与眼前的世界（素材包·脚本逐字拷贝·判断件见下方 !指令区）\n"
+        f"### 用法: 主 agent 通读本包 → 追加 !指令（必填四件＋条件件 !附注 / 行级改 !改: <原文> → <新文> / 行级删 !删: <类别> <原文> / 整节删除 !剔除: <标题> 〔类别〕 / 可选 !时间线保留: <kw;kw>）"
+        f"→ context --dispatch {role} --apply → Agent prompt 引用成品文件（形状＝subagent_prompt.md §一 代码块）\n"
+    )
+    body = [
+        hdr,
+        "--- !指令区（主 agent 在此行后追加 !改/!删/!剔除/!附注/!时间线保留 行） ---",
+        "--- 现在的时间 ---",
+        now_t,
+        "--- 我的档案：人格与记忆（档案全文） 开始 ---",
+        md_text,
+        "--- 我的档案：人格与记忆（档案全文） 结束 ---",
+        "--- 我的状态：此刻的我（引擎键与轮次行已剥） ---",
+        st_text,
+        "--- 我所在的现场 ---",
+    ] + sec5 + [
+        "--- 这里发生过什么（可加 !时间线保留 裁剪·轮次行已剥） ---",
+        _dispatch_sanitize_timeline(tl_text),
+        "--- 怎么想、怎么写／产出格式 ---",
+        skeleton_tail,
+    ]
+    draft.write_text("\n".join(body) + "\n", encoding="utf-8", newline="")
+    print(f"[OK] 派发素材草稿: {draft}")
+    print(f"[NEXT] 1) 读草稿 2) 追加 !指令 3) context --dispatch {role} --apply 4) Agent prompt 引用成品")
+
+
 def cmd_context(world_dir: Path, role: str | None = None):
     """Runtime Context 机械导出（v0.28·只读·exit 0 恒过）——direction 拍级字段编译（当前拍戏剧问题/guidance/
     调度单/时间窗口/转场）+ 推进池CT摘要 + 环境压力项 + 该角色相关事件/可观察行动。
@@ -7954,6 +8593,24 @@ def cmd_context(world_dir: Path, role: str | None = None):
     cur_beat = str(dr.get("当前拍", "") or "").strip()
 
     print(f"[CONTEXT] {world_dir.name} · 当前拍: {cur_sl}/{cur_beat or '(未设)'} · 世界时间: {str((ws.get('时间') or {}).get('具体时间', '')) or '(未设)'} · 轮次: {ws.get('轮次', '-')}")
+    # 世界态势（W0 摘要·world_dynamics.md）
+    scene_dir_ctx = get_scene_dir(world_dir)
+    _wps_ctx = ws.get("世界进程") if isinstance(ws, dict) else None
+    if isinstance(_wps_ctx, dict) and _wps_ctx:
+        print("  世界进程:")
+        for _wp_id, _wp in _wps_ctx.items():
+            if isinstance(_wp, dict):
+                print(f"    {_wp_id}: {_wp.get('名称','')} · {_wp.get('状态','')} · 进度={_wp.get('进度','')} · 下次节点={_wp.get('下次节点','')}")
+    if scene_dir_ctx:
+        try:
+            _sd_ctx = yaml.safe_load((scene_dir_ctx / "scene_state.yaml").read_text(encoding="utf-8")) or {}
+        except Exception:
+            _sd_ctx = {}
+        _groups_ctx = _sd_ctx.get("群像态势") if isinstance(_sd_ctx, dict) else None
+        if isinstance(_groups_ctx, list) and _groups_ctx:
+            _glines = [f"{g.get('群体','?')}（{g.get('规模','?')}·{g.get('状态','?')}）" for g in _groups_ctx if isinstance(g, dict)]
+            if _glines:
+                print("  群像态势: " + "；".join(_glines))
     # 拍问题（若当前拍对应 storylines 拍序则取戏剧问题）
     _drama_q = ""
     _payoff = ""
@@ -7977,11 +8634,11 @@ def cmd_context(world_dir: Path, role: str | None = None):
     _sched = str(dr.get("调度单", "") or "").strip()
     if _sched:
         print(f"  调度单: {_sched}")
-    # 转场（③已判切换场景 → ④须把 POV 位置落到目标场景）
+    # 转场（③已声明去向 → ④ 落卡，W1 判位移结果 → ⑤ 按位置执行）
     _tr = _map_field(dr.get("转场"))
     _tr_tgt = str(_tr.get("目标场景", "") or "").strip()
     if _tr_tgt and _tr_tgt != "无":
-        print(f"  转场: 目标场景={_tr_tgt}（③已判切换场景·POV 位置须落到该场景·⑤按场景切换流程执行）")
+        print(f"  转场: 目标场景={_tr_tgt}（③已声明去向·行动卡须指向该目标地；W1 判位移结果 → ⑤ 按位置执行）")
     # 时间窗口（拍级·剩余由脚本导出·v0.29）
     _win = _map_field(dr.get("时间窗口"))
     if isinstance(_win, dict) and str(_win.get("预算", "") or "").strip():
@@ -8289,6 +8946,9 @@ def main():
     parser.add_argument("--live", action="store_true", help="scan 仅当前文件（排除历史轮转 narrative.*.md 与 archive）")
     parser.add_argument("--force", action="store_true", help="write-raw/append-raw --batch: 显式回退轮·绕过 audit ④ 轮次单调/⑬b 轨迹覆盖写（其余硬性检查照常·回退后必做残留扫描+validate）")
     parser.add_argument("--maintenance", action="store_true", help="write-raw/append-raw --batch: 维护批模式——豁免段级完整性闸（角色覆盖/ACTION↔decision 共现/必含项/施压方向/轨道/cast），op 级合法性校验照常（格式/白名单/单写者/结构化 APPEND/轮次单调）。用途=同轮续批字段修复/数据归一，一批只含增量 op")
+    parser.add_argument("--commit", action="store_true", help="write-raw/append-raw --batch: 预演+实跑一次完成——内部先跑同源 dry-run（exit 1 即中止不实跑），通过立即提交；替代手工「--dry-run && 实跑」两步")
+    parser.add_argument("--dispatch", metavar="角色", help="context 子命令：生成建档派发素材包 tmp/dispatch_{角色}.md.draft（确定性素材逐字拷贝·判断槽留待主 agent !指令）")
+    parser.add_argument("--apply", action="store_true", help="context --dispatch 后处理：执行 !指令（!剔除: 标题关键词／!附注: 判断层文本）→ 成品 dispatch_{角色}.md（去 .draft·!行清空）")
     parser.add_argument("--asset", help="reset-cycle: 事件重置指定角色（单角色模式·登记事件条目·不重建周期倒计时）")
     parser.add_argument("extra", nargs="*", help="write-raw/append-raw 的额外参数: <文件key> <YAML键路径> [内容]")
     # storyline/beat 子命令 help 直达（argparse 内建 --help 会拦截并打印全局 help）
@@ -8312,8 +8972,32 @@ def main():
     elif args.action == "write":
         cmd_write(world_dir, full_replace=args.full, dry_run=args.dry_run)
     elif args.action == "write-raw":
+        if args.commit and not args.dry_run:
+            _commit_pass = False
+            try:
+                cmd_write_raw(world_dir, args.extra, batch=args.batch, dry_run=True, force=args.force, input_file=args.file, resume_from=args.resume_from, maintenance=args.maintenance)
+                _commit_pass = True
+            except SystemExit as _se:
+                if _se.code in (None, 0):
+                    _commit_pass = True
+                else:
+                    raise
+            if _commit_pass:
+                print("[COMMIT] 预演通过——立即实跑", file=sys.stderr)
         cmd_write_raw(world_dir, args.extra, batch=args.batch, dry_run=args.dry_run, force=args.force, input_file=args.file, resume_from=args.resume_from, maintenance=args.maintenance)
     elif args.action == "append-raw":
+        if args.commit and not args.dry_run:
+            _commit_pass = False
+            try:
+                cmd_write_raw(world_dir, args.extra, batch=args.batch, append_mode=True, dry_run=True, force=args.force, input_file=args.file, resume_from=args.resume_from, maintenance=args.maintenance)
+                _commit_pass = True
+            except SystemExit as _se:
+                if _se.code in (None, 0):
+                    _commit_pass = True
+                else:
+                    raise
+            if _commit_pass:
+                print("[COMMIT] 预演通过——立即实跑", file=sys.stderr)
         cmd_write_raw(world_dir, args.extra, batch=args.batch, append_mode=True, dry_run=args.dry_run, force=args.force, input_file=args.file, resume_from=args.resume_from, maintenance=args.maintenance)
     elif args.action == "delete":
         sys.exit(0 if cmd_delete(world_dir, args.extra) else 1)
@@ -8343,7 +9027,10 @@ def main():
     elif args.action == "precheck":
         sys.exit(cmd_precheck(world_dir))
     elif args.action == "context":
-        cmd_context(world_dir, args.extra[0] if args.extra else None)
+        if args.dispatch:
+            cmd_context_dispatch(world_dir, args.dispatch, apply_mode=args.apply)
+        else:
+            cmd_context(world_dir, args.extra[0] if args.extra else None)
     elif args.action == "map-sync":
         cmd_map_sync(world_dir)
     elif args.action == "init-states":
@@ -8357,7 +9044,7 @@ def main():
     elif args.action == "in-track":
         cmd_in_track(world_dir)
     elif args.action == "ledger":
-        cmd_ledger(world_dir, args.extra)
+        cmd_ledger(world_dir, args.extra, full=args.full)
 
 if __name__ == "__main__":
     main()
