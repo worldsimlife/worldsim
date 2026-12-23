@@ -36,6 +36,26 @@ def _states_files(d: Path) -> list[Path]:
     return sorted(f for f in d.iterdir() if f.is_file() and f.name not in SNAP_META)
 
 
+def _state_rel_files(d: Path) -> list[str]:
+    """states/ 下全部普通文件（递归·含 _engine/ 子目录）→ 相对路径列表。"""
+    return _rel_files(d)
+
+
+def _snap_state_entries(srcdir: Path) -> list[tuple[str, Path]]:
+    """快照内状态文件（顶层平铺文件＋_engine/ 等子目录文件；排除 scenes/ 与 MANIFEST.md）→ [(rel, abs)]。"""
+    out: list[tuple[str, Path]] = []
+    if not srcdir.is_dir():
+        return out
+    for fp in sorted(srcdir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(srcdir).as_posix()
+        if rel in SNAP_META or rel.startswith("scenes/"):
+            continue
+        out.append((rel, fp))
+    return out
+
+
 def confirm_destructive(world: str, action: str, snapname: str, force: bool, prompt: str) -> None:
     if force:
         return
@@ -128,8 +148,11 @@ def main():
         outdir.mkdir(parents=True)
 
         file_count = 0
-        for f in _states_files(world_dir / "states"):
-            shutil.copy2(f, outdir / f.name)
+        for rel in _state_rel_files(world_dir / "states"):
+            src = world_dir / "states" / rel
+            dst = outdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
             file_count += 1
         if (world_dir / "scenes").is_dir():
             shutil.copytree(world_dir / "scenes", outdir / "scenes")
@@ -170,28 +193,34 @@ def main():
             bak_ts = str(int(datetime.now().timestamp()))
             bakdir = snap_dir / f"_before_{bak_ts}"
             bakdir.mkdir(parents=True)
-            for f in _states_files(world_dir / "states"):
-                shutil.copy2(f, bakdir / f.name)
+            for rel in _state_rel_files(world_dir / "states"):
+                src = world_dir / "states" / rel
+                dst = bakdir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
             if (world_dir / "scenes").is_dir():
                 shutil.copytree(world_dir / "scenes", bakdir / "scenes")
             print(f"当前状态已备份到: _before_{bak_ts}")
 
         restored = 0
-        snap_states = _states_files(srcdir)
-        for f in snap_states:
-            shutil.copy2(f, world_dir / "states" / f.name)
+        snap_states = _snap_state_entries(srcdir)
+        snap_rels = {rel for rel, _ in snap_states}
+        for rel, f in snap_states:
+            dst = world_dir / "states" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst)
             restored += 1
-            print(f"  恢复: states/{f.name}")
-        # 磁盘上有、快照中没有的状态文件 → 归档（防旧动态文件残留）
+            print(f"  恢复: states/{rel}")
+        # 磁盘上有、快照中没有的状态文件 → 归档（防旧动态文件残留；含 _engine/ 子目录）
         if (world_dir / "states").is_dir():
-            arc_names = {f.name for f in snap_states}
             ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            for f in _states_files(world_dir / "states"):
-                if f.name not in arc_names:
-                    dst = archive_dir / f"load_extra_{ts}" / f.name
+            for rel in _state_rel_files(world_dir / "states"):
+                if rel not in snap_rels:
+                    src = world_dir / "states" / rel
+                    dst = archive_dir / f"load_extra_{ts}" / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(str(f), str(dst))
-                    print(f"  归档(存档无此文件): states/{f.name}")
+                    os.replace(str(src), str(dst))
+                    print(f"  归档(存档无此文件): states/{rel}")
 
         # ── 场景目录差异恢复 ──
         if (srcdir / "scenes").is_dir():

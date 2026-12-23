@@ -24,6 +24,8 @@
 |---|---|---|---|
 | 编号 | 决策编号 `Dn` | 各 `phase_*.md` 的决策契约块 | **限定编号**：`phase_director.md D4`——`Dn` 前缀被 4 个文件共用，**跨文件引用必须带文件名**，裸编号不可判定 |
 | 编号 | 编排层编号 `On` | `phase_actor.md` | **限定编号**：`phase_actor.md O2` |
+| 枚举 | 环边界五态（已行动／零卡／待指令／待行动／未定） | `phase_actor.md`「链收敛」 | **引名**；零卡与待指令不可混用；待指令＝驱动已尽且需新选择，不是「本轮无新输入」 |
+| 判据 | 数据层 L0／L1／L2 | `actor_decision.md`「数据层（三档）」 | 指针；L0＝本轮已入链、L1＝已落盘、L2＝档案记忆 |
 | 编号 | 闸门清单编号（C/S/R/A/K/W） | `gates.md` | **限定编号**：`gates.md A9` |
 | 编号 | 七层叙述顺序 ①–⑦ | `actor_decision.md` | **限定编号**：`actor_decision.md ③ 认知评估`——跨文件引用带文件名 |
 | 阈值 | 正文 token **生成目标** | `phase_writer.md`「长度与风格」 | 可直接引用；**硬底线**存 `scripts/worldctl.py` 常量——目标与底线刻意分离，文档只写目标、不写底线值 |
@@ -40,9 +42,10 @@
 | 枚举 | 四爆破（施压方向） | `phase_dramatist.md` D11 | 指针 |
 | 枚举 | 压力扫描十源 | `phase_dramatist.md` D8 | 指针 |
 | 白名单 | O2 豁免白名单 | `actor_decision.md`「META 绑定声明」 | 指针 |
-| 判据 | 子 agent 派发类型（建档派发／续环追加） | `subagent_prompt.md` 首段 | 指针——分界＝本上下文 META 有无该角色会话名绑定（**不是** O2 的「宿主不可续话」豁免） |
+| 判据 | 子 agent 派发类型（round／followup） | `subagent_prompt.md` 首段＋`context --prompt/--followup` | 指针——子 agent 会话每角色一份、跨轮跨环续用（新一轮 round 文件路径追加同一活会话；轮内 followup 追加；仅会话不可续才重建）；每轮 round 文件（含读取清单）；`META 绑定` 写 `round:tmp/round_r{轮}_{角色}.md`；宿主会话 id 由主 agent 自持，skill 不存 `session_key` |
+| 判据 | 人格与认知上限 | `characters/CHAR_{名}.md`（人格）＋ round「我的认知边界」（档位上限） | 指针——人格直读可见静态文件（本会话读一次）；上限由 `context --prompt` 投影进 round「我的认知边界」；**内容定义不在此另立** |
 | 约定 | 规则文件主语·指代分工（角色侧：我／角色／他／她／你） | `actor_decision.md`「一、心声」·「语义与自治原则」首条「词形分工」 | 指针——判据＝「角色」后接自己／自身＝自指违规（「角色本人」只用于元信息）；他／她／你与「我」同句指同一人＝违规 |
-| 约定 | 派发骨架主语分层（代码块内外·槽名括号·「你」的唯一合法位置） | `subagent_prompt.md` 用途块「主语分层」 | 指针——槽名括号不随 prompt 外发，判据见该条 |
+| 约定 | round 节与判断槽（主 agent 只填三槽） | `subagent_prompt.md` §一／§三 | 指针——round 由工具生成，主 agent 只写可感知过滤／这一刻新出现的变化／`!称呼` |
 | 命令 | 解释器 | 全库统一 `python3` | — |
 | 约定 | YAML 敏感字符清单 | `write_protocol.md`「结构化短字段 → write」 | 指针 |
 | 字段 | 批次账本内容与读用面 | `write_protocol.md`「批次账本」 | 指针 |
@@ -50,8 +53,9 @@
 | 字段 | CT 字段（含 施压契约） | `phase_dramatist.md`「写入」 | 指针 |
 | 字段 | 施压契约（受力点/赌注/载体/验收事实） | `phase_dramatist.md` D11 | 指针 |
 | 字段 | 本拍阻力/本拍代价/验收事实/顶点约束.不可逆代价 | `phase_storyliner.md` D6 | 指针 |
-| 字段 | 连续行动轨迹七子字段 | `actor_decision.md`「必写项」 | 指针 |
+| 字段 | 连续行动轨迹八子字段 | `actor_decision.md`「必写项」 | 指针 |
 | 字段 | 世界推演规则（W0/W1·行动/W1·时间/RWS/`###WORLD`） | `world_dynamics.md` | 指针 |
+| 判据 | 受影响重评与环间变化包（必查全集／十渠道／路由／`###AFFECT` 格式／注入下一环） | `phase_actor.md`「受影响重评机制」 | 指针——挂在 `W1·行动` 收尾子步（`world_dynamics.md` §6.5.1）；脚本经 `context --ringlog-append --affect` 收存、`gate actor` 校验；下一环 `--note-file` 必填 |
 | 字段 | 世界进程 / 群像态势键表 | `keys.md` | 指针 |
 | 字段 | 世界提交（读 W0/W1 → 落盘） | `phase_keeper.md`「世界提交」 | 指针 |
 | 字段 | `guidance` 三成分（问题／张力方向／焦点提示） | `phase_director.md` P2 | 指针——张力方向管压力走向、焦点提示管张力落点；⑥ 的取材点＝`phase_writer.md`「语域·本拍性质」与「执行顺序①」 |
@@ -61,3 +65,8 @@
 - **新增元信息前先查本表** — 已有权威位则补进该位，不另立第二处
 - **改动元信息后扫本表** — 确认引用处是否需同步（引名形式不随编号变化，通常无需改）
 - **本表可机检** — 运行 `python3 scripts/lint_docs.py`（维护期·非运行期·只报告不改）检查三类：**裸编号**（`Dn` 跨文件引用未带文件名/阶段限定）、**悬空引用**（`X.md「Y」` 的目标文件或锚点文本不存在）、**命令名**（`python <脚本>` 应为 `python3`）。**阈值多值**一项待本表扩为阈值登记表后再加。
+
+| 结构 | 角色档案可见／引擎分层 | `characters/CHAR_{名}.md`（可见）／`characters/_engine/CHAR_{名}.md`（引擎） | 路径约定；字段归属见 `keys.md` |
+| 结构 | 角色状态可见／引擎分层与 `轮次元数据` | `keys.md` §CHAR_{name}_state.yaml、§CHAR_{name}_state_engine.yaml | 指针 |
+| 结构 | 世界公开层（`SETTING.public.md`／`REGION.public.md`） | `session_recovery.md` 第一章 | 指针 |
+| 枚举 | `世界进程.可见性`（公开/感知者/隐藏） | `keys.md` `世界进程.{WP-ID}.可见性` 行 | 指针 |

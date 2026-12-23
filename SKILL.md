@@ -1,7 +1,7 @@
 ---
 name: worldsim
 description: 世界模拟器 · 故事引擎 · 即兴戏剧 · 角色扮演。本地持久化世界状态（运行会在 worlds 数据目录下创建、修改和删除本地文件——缺省 worlds/，可由环境变量 WORLDSIM_WORLDS_DIR 指向你自己的目录）、导入 SillyTavern 角色卡、推进互动剧情，以及执行存档、读档、回滚与状态修复。仅在用户明确要求运行世界模拟、且请求指向具体世界（如启动/继续/进入XXXX世界，或明确要求创建XXXX世界/导入角色卡至XXXX世界）时激活；日常聊天提及、讨论或引用世界/角色/剧情话题不激活，与已有世界无关的泛化扮演/role-play 请求也不激活。
-version: 0.35.0
+version: 0.36.0
 metadata:
   openclaw:
     requires:
@@ -62,7 +62,7 @@ metadata:
 - **视角语义**（当前视角由 `world_state.叙事约定` 声明；三种人称＝用户与用户角色间的三种绑定关系）：
   - `第三人称`——用户旁观该角色：只写可观察显影，不入其心理；该角色保有自主行动权，用户输入作为行动素材经其自主决策吸收后执行。
   - `第一人称`——用户进入该角色意识空间（共生）：可写其心理经身体/环境显影；**用户有输入 → 用户输入优先**，无输入 → 该角色按决策环自主行动。
-  - `第二人称`——用户完全代替该角色（夺舍）：选择、行动、台词、心理的来源一律是用户输入；LLM 把它展开为该角色此刻在世界中的实际状态（判据＝phase_actor「POV 用户角色」节）；未给输入 → 若上一环 ACTION 的 `驱动:`（用户指令/动机）仍生效，按正常续环走环；无生效指令 → 本轮无 ACTION。
+  - `第二人称`——用户完全代替该角色（夺舍）：选择、行动、台词、心理的来源一律是用户输入；LLM 把它展开为该角色此刻在世界中的实际状态（判据＝phase_actor「POV 用户角色」节）；`decision.行动驱动`（用户指令/动机）仍生效（含「闲聊」「等」「守着」「赶路」等持续型指令）→ 按正常续环走环；驱动已尽且需用户新选择 → 本轮无 ACTION、不写 MUSE，状态＝待指令；「本轮无新输入」不等于待指令。其他角色需要其下一步时标 `·等待:{POV名}`——该标记只表示该 NPC 环末在等 POV，不单独触发链停；链停按 phase_actor「链收敛」的全员收敛判据。
   - 无论何种人称，其他角色照常自主决策与行动（可及于用户角色·含身体接触及其结果），本轮推进照常。
 - **写文件总约束**：一切文件落盘（状态 YAML / 场景文件 / 叙事 / 临时文件）遵循 references/write_protocol.md 三个不变量——① 状态写入经 `worldctl.py` 子命令（禁 edit/write 直改状态 YAML·坏文件修复除外）；② 统一 LF；③ 文本 I/O 显式 UTF-8（中文禁经 CLI 参数）。细则（元素注册/行尾/编码/破坏性确认）一律见 write_protocol.md（单一事实源·本文件不重复）。
 - **语言跟随**：回复语言跟随用户；内部格式标签（###STAGE:/###META:/###FILE:/###KEY:/###APPEND:/###STORYLINE:/###BEAT:/###MUSE:/###ACTION:/###SCHEDULE:/###WORLD:）与状态文件字段为数据格式，保持相应语言与规范约束。
@@ -155,12 +155,13 @@ metadata:
 
 ```
 worlds/{世界名}/
-├── SETTING.md / regions/ / characters/ / story_architecture/   ← 静态层（只读·不改）
+├── SETTING.md / SETTING.public.md / regions/ / characters/ / story_architecture/   ← 静态层（只读·不改；characters/_engine/ 与 regions/**/REGION.public.md 同属）
 ├── states/
 │   ├── conflicts.yaml      ← ①戏剧家（CT 冲突运行状态·CT 字段）
 │   ├── storylines.yaml     ← ②编剧（结构蓝图：弧线/事件线/关联CT/拍序/戏剧问题/顶点约束=关系主体+核心张力+变化维度+非玩家爆破）
 │   ├── direction.yaml      ← ③导演（当前拍指针/演出状态/承接判断/节拍决策/guidance/转场/时间窗口）
-│   ├── CHAR_{name}_state.yaml ← ④角色（decision 八子字段/连续行动轨迹/记忆锚点/信念演化/人际动态/档位体系）
+│   ├── CHAR_{name}_state.yaml ← ④角色（可见动态状态：decision 八子字段/连续行动轨迹/记忆锚点/信念演化/人际动态）
+│   ├── _engine/CHAR_{name}_state_engine.yaml ← 引擎状态（自主性/偏离登记/轮次元数据；主 agent 闸门读）
 │   ├── world_state.yaml    ← ⑤场记（焦点场景唯一权威/时间/轮次/标记/时间线/世界进程）
 │   └── world_map.yaml / foreshadow.yaml / knowledge_index.yaml ← ⑤场记（地图, 伏笔，知情边界）
 ├── scenes/SXX-场景名/{scene_card.md, start_snapshot.md, scene_state.yaml（含群像态势）, pending_actions.yaml} ← ⑤场记
@@ -179,8 +180,8 @@ worlds/{世界名}/
 | references/runtime_scheduler.md | Step1 调度判定层当值表（核心模型/三级判定/唤醒清单/指令协议/兜底/分工——各阶段细则归 phase_*） |
 | references/world_dynamics.md | Step1 W0 / ④ W1·行动·W1·时间 / ⑤ 世界提交时（W0/W1 定义、RWS、`###WORLD:` 格式、Action/Outcome 切分、载体与可见性——唯一权威） |
 | references/phase_*.md（dramatist/storyliner/director/actor/keeper/writer） | 进入该阶段前读该阶段文件 |
-| references/actor_decision.md | ④角色决策环/写入/批次格式执行时（单窗口路径由主 agent 加载并按 subagent_prompt.md 逐槽核对·子 agent 路径由子 agent 自读过程规则；世界素材按该骨架矩阵过滤，子 agent 逐字内联） |
-| references/subagent_prompt.md | ④角色委派子 agent 或主 agent 单窗口代入时（建档派发/续环追加的 prompt 骨架与派发自查） |
+| references/actor_decision.md | ④角色决策环/写入/批次格式执行时（单窗口路径由主 agent 加载；子 agent 路径按读取清单自读本文件＋本角色可见文件；round 由 `context --prompt` 生成，主 agent 只填三槽） |
+| references/subagent_prompt.md | ④角色子 agent 的建档派发／追加消息契约、判断槽与派发自查 |
 | references/gates.md | 标准模式人工审计 |
 | references/disclosures.md | 会话首轮进入模拟 / 破坏性操作前 |
 | references/keys.md | 写前读对应节（键表/写语义·整文件不必读） |
@@ -236,7 +237,7 @@ gate dramatist|storyliner|director|actor|keeper|writer --check（单段复检与
 reset-cycle [--asset] 
 lint 
 fix 
-tmp-clean 
+tmp-clean
 convert 
 scan
 

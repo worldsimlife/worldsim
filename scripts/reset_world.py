@@ -56,7 +56,10 @@ def main():
     states_dir = world_dir / "states"
     if states_dir.is_dir():
         for f in sorted(states_dir.iterdir()):
-            if f.is_file():
+            if f.is_dir():
+                safe_rmtree(f)
+                print(f"  删除: states/{f.name}/")
+            elif f.is_file():
                 safe_unlink(f)
                 print(f"  删除: states/{f.name}")
 
