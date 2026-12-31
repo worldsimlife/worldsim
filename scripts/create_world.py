@@ -19,12 +19,22 @@ from _paths import SKILL_DIR, worlds_root
 WORLDS_ROOT = worlds_root()
 
 
+USAGE = "用法: python3 scripts/create_world.py <世界名>"
+
+
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] in ("-h", "--help"):
+        print(USAGE)
+        print("在 worlds 根下创建新世界脚手架（仅 .md 静态骨架）。世界名只能包含字母/数字/下划线/连字符，且不能以连字符开头。")
+        sys.exit(0)
     if not argv or not argv[0]:
-        print("用法: python3 scripts/create_world.py <世界名>", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         sys.exit(1)
     world = argv[0]
+    if world.startswith("-"):
+        print(f"错误: 世界名不能以连字符开头: '{world}'（查看用法: --help）", file=sys.stderr)
+        sys.exit(1)
 
     # 世界名校验：仅字母/数字/下划线/连字符（防路径穿越）——与旧 create_world.py 一致
     if not re.fullmatch(r"[A-Za-z0-9_-]+", world):
